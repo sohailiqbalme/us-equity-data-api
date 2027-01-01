@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from us_equity_data_api.collectors.sec import download, fetch, fetch_submissions, save
+from us_equity_data_api.collectors.sec import SourceUnavailableError, download, fetch, fetch_submissions, load_env, save
 from us_equity_data_api.refresh import writer_lock
 from us_equity_data_api.collectors.sources import FEEDS, parse_extra
 
@@ -140,6 +140,7 @@ def _signals(key):
 
 
 def main():
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument(
         "dataset",
@@ -176,12 +177,26 @@ def main():
                     subprocess.SubprocessError,
                     TypeError,
                     SyntaxError,
+                    SourceUnavailableError,
                 ) as e:
-                    failed.append((dataset, key, type(e).__name__))
+                    # Stated reason (e.g. source_unavailable_http_403
+                    # for notices), never a silent empty success.
+                    failed.append(
+                        (dataset, key,
+                         getattr(e, "reason", None)
+                         or type(e).__name__)
+                    )
             if failed:
                 raise SystemExit(str(failed))
         elif (k, a.key) in FEEDS:
-            fetch(k, a.key, FEEDS[k, a.key])
+            try:
+                fetch(k, a.key, FEEDS[k, a.key])
+            except SourceUnavailableError as e:
+                # e.g. notices HTTP 403: stated reason, non-zero
+                # exit, prior snapshot (if any) left untouched.
+                raise SystemExit(
+                    f"{k} {a.key}: {e.reason} ({e})"
+                ) from None
         elif k in ("insiders", "holdings", "exposure"):
             if not re.fullmatch(r"[0-9]{1,10}", a.key or ""):
                 p.error("supply CIK")

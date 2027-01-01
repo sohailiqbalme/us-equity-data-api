@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 1.1.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 1.2.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -349,9 +349,12 @@ pull request, on pinned Python 3.12 with hash-pinned dependencies
 file must be added/updated manually by the repository owner** (GitHub
 UI, or a token with the workflows permission): the GitHub App used for
 automated pushes cannot push workflow files and gets a 403, so a green
-local suite does not by itself mean CI is running.
+local suite does not by itself mean CI is running. Until the owner
+adds it, the two workflow-content tests skip with that reason (so the
+pushed-repo suite stays green); when the file is present they assert
+its content as before.
 
-Accuracy status (1.1.0): **no live result published; live accuracy
+Accuracy status (1.2.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
 tool (`python -m us_equity_data_api.accuracy`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
@@ -460,7 +463,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (1.1.0)
+## Contract notes (1.2.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
@@ -480,6 +483,16 @@ its output must not be presented as an official market record.
   no live use until display rights are granted per source.
 - Filings: `GET /v1/companies/{cik}/filings` is the clean CIK-keyed
   contract; symbol-keyed routes remain for compatibility.
+- Peers inputs: the bundle's `sector_industry.peers_inputs` includes
+  `same_industry_candidates` — exact same-SIC companies found in the
+  stored submissions snapshots, joined to the directory, sorted by
+  CIK with no ranking or scoring. The directory carries no SIC, so
+  candidates cover only the ingested universe, not all listed
+  companies; `candidate_universe` in the response states that scope
+  with counts (including directory companies with no stored
+  submissions, which cannot be classified). To widen the candidate
+  set, ingest submissions for more CIKs. See
+  `docs/FIELD-INVENTORY.md` §8.
 - Serving: `python -m us_equity_data_api.serve` binds loopback. Remote serving requires
   TLS (`DATA_TLS_CERT` + `DATA_TLS_KEY`) or a TLS-terminating reverse
   proxy acknowledged via
@@ -489,3 +502,35 @@ its output must not be presented as an official market record.
   against an independent reference file and writes an error report;
   live SEC checks are out of scope for this academic release; see
   "Accuracy status" under Verify and test.
+- Prices by CIK (manifest category 4, 330 fields): prices are as of
+  the latest completed session, not an intraday or carried-forward
+  quote. A CIK identifies an issuer, not an instrument: when a CIK
+  has several instruments, `symbol=` (or `instrument_id=`) is
+  **required** on `GET /v1/companies/{cik}/prices` — without a
+  selector the API returns 409 `AMBIGUOUS_INSTRUMENT` with the
+  candidates and never picks one silently. The same rule is in the
+  bundled `openapi.json` description for that route. Manifest
+  scoring categories are recorded in `docs/FIELD-INVENTORY.md` §18.
+- `sources_check` disk space: verification copies the whole database
+  to a private temporary file (SQLite backup API) and verifies the
+  copy, so the temp filesystem needs free space of at least roughly
+  the database size, plus headroom for the verification writes into
+  the copy. If the default temp directory is small or a tmpfs, point
+  `TMPDIR` at a filesystem with room, e.g.
+  `TMPDIR=/path/with/space python -m us_equity_data_api.verification.sources_check`.
+  The copy is removed when the run finishes; the live database is
+  not written unless `--certify` is given.
+- Normalizer version and re-ingest: the current normalizer is
+  `us-data/0.9.0` (`NORMALIZER` in
+  `src/us_equity_data_api/collectors/sec.py`), stamped into every
+  snapshot/batch at ingest; responses report the stored value, and
+  pre-migration rows report `us-data/legacy`. Provenance replay
+  re-parses the stored raw bytes with the current code, so after a
+  validation/parser change, previously stored data can fail replay
+  (a replay exception or a row mismatch in `sources_check` / a
+  verified read). That failure is fail-closed by design — do not
+  edit stored bytes to make it pass. Re-ingest the affected
+  dataset/partition from its source under the new code (and a bumped
+  normalizer version when normalization/validation semantics
+  change); until then the affected data may fail verification or be
+  withheld rather than served as verified.

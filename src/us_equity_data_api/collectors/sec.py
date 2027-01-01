@@ -21,6 +21,122 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 DB = Path(os.getenv("DATA_DB", "market.sqlite"))
+_DB_AT_IMPORT = DB
+_DB_FROM_LOAD_ENV = None
+
+
+def load_env():
+    """Load .env (config loader) and re-resolve DB from it.
+
+    Every collector/entry module calls this first thing on start
+    (its main() / __main__ block), so a direct
+    ``python -m us_equity_data_api.collectors.feeds funds US``
+    picks up DATA_DB / DATA_USER_AGENT / provider keys from .env
+    exactly like serve/cli do. Real environment variables always
+    override .env file values (config.load_dotenv). DB is only
+    re-resolved while it still holds the import-time (or a
+    previous load_env) value, so a caller/test that pointed DB
+    elsewhere explicitly is never silently redirected.
+    Returns the variable NAMES loaded from the file.
+    """
+    global DB, _DB_FROM_LOAD_ENV
+    from us_equity_data_api.config import load_dotenv
+
+    loaded = load_dotenv()
+    raw = os.getenv("DATA_DB") or os.getenv("DATA_DB_PATH")
+    if raw and DB in (_DB_AT_IMPORT, _DB_FROM_LOAD_ENV):
+        DB = Path(raw)
+        _DB_FROM_LOAD_ENV = DB
+    return loaded
+
+
+class SourceUnavailableError(RuntimeError):
+    """Upstream source unavailable (e.g. HTTP 403 from notices).
+
+    Carries a stated, machine-readable ``reason`` such as
+    ``source_unavailable_http_403``. This is never an empty
+    success: collectors record the reason as the job status and
+    exit non-zero; readers keep serving any prior verified
+    snapshot, flagged stale/failed with this reason.
+    """
+
+    def __init__(self, reason, detail=None):
+        self.reason = reason
+        super().__init__(detail or reason)
+
+
+def source_unavailable_from_curl(stderr, host, returncode):
+    """SourceUnavailableError from a failed curl run.
+
+    Only the HTTP status code is reported; curl's stderr (which
+    echoes the URL) is never propagated.
+    """
+    text = (
+        stderr.decode("utf-8", "replace")
+        if isinstance(stderr, (bytes, bytearray))
+        else str(stderr or "")
+    )
+    match = (
+        re.search(r"\bHTTP[/ ]\d(?:\.\d)?\s+(\d{3})\b", text)
+        or re.search(r"returned error:\s*(\d{3})\b", text)
+        or re.search(r"\berror:\s*(\d{3})\b", text)
+    )
+    if match:
+        code = match.group(1)
+        return SourceUnavailableError(
+            f"source_unavailable_http_{code}",
+            f"source unavailable: HTTP {code} from {host}",
+        )
+    return SourceUnavailableError(
+        "source_unavailable_transport",
+        f"source unavailable: download from {host} failed "
+        f"(curl exit {returncode})",
+    )
+
+
+def reject_reason_fields(reasons, rejected=None):
+    """Agreed reject fields: reasons list + per-reason counts.
+
+    ``reasons`` is an iterable of per-record reason strings (or a
+    {reason: count} mapping). ``rejected`` is the surface's total
+    rejected count when it may exceed the recorded reasons (a
+    legacy verified_batches count with no rejects-table rows):
+    the unrecorded remainder is counted honestly as
+    ``reason_not_recorded`` so ``sum(counts.values())`` always
+    equals ``max(rejected, recorded)`` and the reasons list is
+    exactly the counts' keys.
+    """
+    counts = {}
+    if isinstance(reasons, dict):
+        items = reasons.items()
+    else:
+        items = ((reason, 1) for reason in (reasons or []))
+    for reason, n in items:
+        text = str(reason).strip() if reason is not None else ""
+        text = text or "reason_not_recorded"
+        counts[text] = counts.get(text, 0) + int(n)
+    recorded = sum(counts.values())
+    if rejected is not None and int(rejected) > recorded:
+        counts["reason_not_recorded"] = (
+            counts.get("reason_not_recorded", 0)
+            + int(rejected) - recorded
+        )
+    counts = dict(sorted(counts.items()))
+    return {
+        "reject_reasons": sorted(counts),
+        "reject_reason_counts": counts,
+    }
+
+
+def merge_reject_reason_counts(count_maps):
+    """Aggregate several reject_reason_counts maps into the fields."""
+    merged = {}
+    for counts in count_maps or []:
+        for reason, n in (counts or {}).items():
+            merged[reason] = merged.get(reason, 0) + int(n)
+    return reject_reason_fields(merged)
+
+
 DIRECTORY = "https://www.sec.gov/files/company_tickers_exchange.json"
 SEC = "https://data.sec.gov/"
 YIELDS = (
@@ -201,6 +317,13 @@ def _ensure_schema_once(db):
     db.execute("""CREATE TABLE IF NOT EXISTS jobs
         (dataset TEXT, identity TEXT, attempted TEXT, status TEXT,
         PRIMARY KEY(dataset,identity))""")
+    # Quarantined records (market partitions and snapshot
+    # datasets such as funds): one row per rejected record with
+    # its reason, so reject_reasons/counts surfaces read the
+    # same evidence the collector recorded.
+    db.execute("""CREATE TABLE IF NOT EXISTS rejects
+        (provider TEXT, kind TEXT, partition TEXT, day TEXT,
+        reason TEXT, PRIMARY KEY(provider,kind,partition,day))""")
     migrate_columns(
         db,
         "snapshots",
@@ -582,6 +705,18 @@ def _validate_submissions(obj):
 
 
 def parse(kind, key, raw):
+    return parse_with_quarantine(kind, key, raw)[0]
+
+
+def parse_with_quarantine(kind, key, raw):
+    """(data, quarantine) -- quarantine [(locator, reason), ...].
+
+    Funds records that are individually bad are quarantined and
+    the rest is returned (flagged by the caller); every other
+    dataset keeps whole-payload fail-closed validation with an
+    empty quarantine. An empty result is never a success: if
+    quarantine emptied the dataset the error states the reasons.
+    """
     if isinstance(raw, (bytearray, memoryview)):
         raw = bytes(raw)
     if not isinstance(raw, bytes):
@@ -597,17 +732,30 @@ def parse(kind, key, raw):
         "submissions",
         "submissions-archive",
     }:
-        from us_equity_data_api.collectors.sources import parse_extra
+        from us_equity_data_api.collectors.sources import (
+            parse_extra_quarantine,
+        )
 
-        data = parse_extra(kind, key, raw)
+        data, quarantine = parse_extra_quarantine(kind, key, raw)
         if not data:
+            if quarantine:
+                fields = reject_reason_fields(
+                    [reason for _locator, reason in quarantine]
+                )
+                raise ValueError(
+                    f"empty dataset: all {len(quarantine)} records "
+                    f"quarantined; reject_reasons="
+                    f"{fields['reject_reasons']} "
+                    f"reject_reason_counts="
+                    f"{fields['reject_reason_counts']}"
+                )
             raise ValueError("empty dataset")
-        return data
+        return data, quarantine
     if kind == "treasury":
-        return _parse_treasury(key, raw)
+        return _parse_treasury(key, raw), []
     obj = _loads(raw)
     if kind == "directory":
-        return _parse_directory(obj)
+        return _parse_directory(obj), []
     if not isinstance(obj, dict):
         raise ValueError("issuer document must be an object")
     if kind == "submissions-archive":
@@ -617,14 +765,14 @@ def parse(kind, key, raw):
         cik, sep, name = str(key).partition(":")
         if not sep or archive_identity(cik, name) != str(key):
             raise ValueError("invalid submissions-archive identity")
-        return _validate_filing_table(obj, allow_empty=True)
+        return _validate_filing_table(obj, allow_empty=True), []
     if _cik(obj.get("cik")) != _cik(key):
         raise ValueError("issuer mismatch")
     if kind == "facts":
         _validate_facts(obj)
     else:
         _validate_submissions(obj)
-    return obj
+    return obj, []
 
 
 def _parse_stamp(value, field):
@@ -686,7 +834,7 @@ def save(kind, key, url, raw, retrieved_at=None, source_revision=None):
         or any(ord(c) < 0x20 for c in source_revision)
     ):
         raise ValueError("invalid source_revision")
-    data = parse(kind, key, raw)
+    data, quarantine = parse_with_quarantine(kind, key, raw)
     now = datetime.now(UTC)
     if retrieved is not None and (retrieved - now).total_seconds() > 300:
         raise ValueError("retrieved_at is in the future")
@@ -756,10 +904,37 @@ def save(kind, key, url, raw, retrieved_at=None, source_revision=None):
                     source_revision,
                 ),
             )
+            # Quarantine evidence replaces the prior snapshot's:
+            # the served rest is flagged incomplete with these
+            # reasons (rejects table, provider='sec').
+            db.execute(
+                "DELETE FROM rejects WHERE provider='sec' "
+                "AND kind=? AND partition=?",
+                (kind, key),
+            )
+            db.executemany(
+                "INSERT INTO rejects(provider,kind,partition,day,reason) "
+                "VALUES('sec',?,?,?,?)",
+                (
+                    (kind, key, f"row:{locator}", reason)
+                    for locator, reason in quarantine
+                ),
+            )
             db.commit()
         except BaseException:
             db.rollback()
             raise
+    if quarantine:
+        fields = reject_reason_fields(
+            [reason for _locator, reason in quarantine]
+        )
+        print(
+            "QUARANTINE", kind, key, len(quarantine),
+            fields["reject_reason_counts"],
+            "serving", len(data) if isinstance(data, list) else "?",
+            "records flagged incomplete",
+            flush=True,
+        )
     return data
 
 
@@ -794,7 +969,7 @@ def download(url):
             "Set DATA_USER_AGENT to your project name and real contact email"
         )
     time.sleep(0.6)
-    raw = subprocess.check_output(
+    result = subprocess.run(
         [
             "curl",
             "-q",
@@ -813,9 +988,18 @@ def download(url):
             agent,
             "--",
             url,
-        ]
+        ],
+        capture_output=True,
     )
-    return raw
+    if result.returncode != 0:
+        # A source answering HTTP 403/404/429/5xx (e.g. Nasdaq
+        # notices refusing the request) is source-unavailable
+        # with a stated reason -- never an empty success and
+        # never a bare traceback type.
+        raise source_unavailable_from_curl(
+            result.stderr, host, result.returncode
+        )
+    return result.stdout
 
 
 def fetch(kind, key, url):
@@ -828,7 +1012,16 @@ def fetch(kind, key, url):
             db.execute(
                 "INSERT OR REPLACE INTO jobs(dataset,identity,attempted,status) "
                 "VALUES(?,?,?,?)",
-                (kind, key, datetime.now(UTC).isoformat(), type(exc).__name__),
+                (
+                    kind,
+                    key,
+                    datetime.now(UTC).isoformat(),
+                    # Source-unavailable (and any error carrying a
+                    # stated reason) records that reason, not just
+                    # the exception type, so status surfaces can
+                    # state why instead of a silent empty/failed.
+                    getattr(exc, "reason", None) or type(exc).__name__,
+                ),
             )
             db.commit()
         raise
@@ -875,6 +1068,7 @@ def fetch_submissions(cik, fetch_fn=None):
 
 
 def main():
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("symbols", nargs="*")
     p.add_argument("--year", type=int, action="append", default=[])

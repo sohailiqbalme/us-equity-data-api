@@ -257,13 +257,16 @@ class IdentityJoinTests(V08Base):
         self.assertEqual(row["instrument_id"], "local:ABC@XNAS#UNKNOWN")
         self.assertEqual(row["cik"], CIK1)
         # Share class is not stated by either source: null + reason,
-        # never inferred from the symbol, row incomplete.
+        # never inferred from the symbol. Academic identity is
+        # complete (currency+MIC stated, class explicitly unstated);
+        # valuation identity stays incomplete.
         self.assertIsNone(row["share_class"])
         self.assertTrue(row["share_class_reason"])
-        self.assertFalse(row["identity_complete"])
+        self.assertTrue(row["identity_complete"])
         self.assertTrue(row["incomplete_for_valuation"])
+        self.assertEqual(row["valuation_missing_fields"], ["share_class"])
         self.assertIn("share_class", row["identity_missing_reason"])
-        self.assertEqual(body["identity_incomplete_count"], 1)
+        self.assertEqual(body["identity_incomplete_count"], 0)
 
     def test_unenrichable_and_unknown_rows_flagged_not_relabelled(self):
         response = self.get_prices(
@@ -602,8 +605,12 @@ class DirectoryTests(V08Base):
         self.assertEqual(ticker["currency"], "USD")
         self.assertIsNone(ticker["share_class"])
         self.assertTrue(ticker["share_class_reason"])
-        self.assertFalse(first["identity_complete"])
+        # Explained unstated share class: academic identity complete,
+        # valuation incomplete, gap still named.
+        self.assertTrue(first["identity_complete"])
+        self.assertTrue(first["incomplete_for_valuation"])
         self.assertIn("share_class", first["identity_missing_fields"])
+        self.assertIn("share_class", first["valuation_missing_fields"])
         self.assertIn("completeness", first)
 
         page2 = self.client.get("/v1/directory?limit=2&offset=2").json()

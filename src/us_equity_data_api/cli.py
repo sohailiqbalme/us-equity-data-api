@@ -27,9 +27,9 @@ Commands:
         all        refresh.py -- one full refresh cycle; extra
                    args pass through.
 
-Direct collector scripts (``python ingest.py ...``) do not load
-.env themselves; this entry point (and serve.py) is the central
-place that does, and children inherit the result.
+Direct collector modules load .env themselves on start too
+(collectors.sec.load_env); this entry point loads it first and
+children inherit the result either way.
 """
 
 import argparse

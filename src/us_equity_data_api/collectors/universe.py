@@ -9,13 +9,19 @@ import re
 import sys
 from datetime import date
 
-from us_equity_data_api.collectors.sec import connect, parse
+from us_equity_data_api.collectors.sec import (
+    connect,
+    merge_reject_reason_counts,
+    parse,
+    reject_reason_fields,
+)
 from us_equity_data_api.collectors.market import (
     MISSING_PRICE_REASON_EXPLANATIONS,
     classify_missing_price,
     fresh_price_source_status,
     identity_completeness,
     instrument_identity,
+    share_class_from_security_name,
     price_freshness,
 )
 from us_equity_data_api.api.provenance import (
@@ -118,14 +124,19 @@ def _completeness(db, names, tables):
             ):
                 verified[row[:3]] = row[3:]
     rejected_counts = {}
+    reject_reasons = {}
     if "rejects" in tables:
-        rejected_counts = {
-            tuple(r[:3]): r[3]
-            for r in db.execute(
-                "SELECT provider,kind,partition,count(*) FROM rejects "
-                "GROUP BY provider,kind,partition"
-            )
+        columns = {
+            r[1] for r in db.execute("PRAGMA table_info(rejects)")
         }
+        reason_expr = "reason" if "reason" in columns else "NULL"
+        for provider, kind, partition, reason, count in db.execute(
+            f"SELECT provider,kind,partition,{reason_expr},count(*) "
+            f"FROM rejects GROUP BY provider,kind,partition,{reason_expr}"
+        ):
+            key = (provider, kind, partition)
+            rejected_counts[key] = rejected_counts.get(key, 0) + count
+            reject_reasons.setdefault(key, []).extend([reason] * count)
     details = []
     for provider, kind, partition, digest, _raw in batches:
         key = (provider, kind, partition)
@@ -143,12 +154,34 @@ def _completeness(db, names, tables):
             reason = "partition_incomplete"
         else:
             continue
+        fields = reject_reason_fields(
+            reject_reasons.get(key, []), rejected
+        )
         details.append(
             {
                 "provider": provider,
                 "kind": kind,
                 "partition": partition,
                 "rejected": rejected,
+                **fields,
+                "completeness_layers": {
+                    "verification": {
+                        "complete": reason != "partition_unverified",
+                        "verified": state is not None,
+                        "digest_match": bool(
+                            state and state[0] == digest
+                        ),
+                    },
+                    "partition": {
+                        "complete": bool(
+                            state
+                            and (state[1] is None or state[1])
+                            and not rejected
+                        ),
+                        "rejected": rejected,
+                        **fields,
+                    },
+                },
                 "reason": reason,
             }
         )
@@ -297,7 +330,23 @@ def audit(day, provider, include_sources=False):
                 "source_last_available_dates": dict(source_last_available_dates),
                 "any_event": s in events,
             }
-            detail.update(instrument_identity(s, r["exchange_code"]))
+            stated_class = (
+                {
+                    "share_class": r["share_class"],
+                    "share_class_source": "stated_by_listing_or_directory",
+                    "share_class_evidence": r.get("share_class_evidence"),
+                    "share_class_reason": None,
+                }
+                if r.get("share_class")
+                else share_class_from_security_name(r.get("name"))
+            )
+            detail.update(instrument_identity(
+                s, r["exchange_code"],
+                share_class=stated_class["share_class"],
+                share_class_source=stated_class["share_class_source"],
+                share_class_evidence=stated_class["share_class_evidence"],
+                share_class_reason=stated_class["share_class_reason"],
+            ))
             detail.update(identity_completeness(detail))
             details.append(detail)
         summary = dict(
@@ -337,6 +386,56 @@ def audit(day, provider, include_sources=False):
         summary["universe_total"] = len(details)
         summary["covered"] = summary["price_on_date"]
         summary["missing"] = summary["missing_session_prices"]
+        # An empty/no-row session is never complete: no listings
+        # at all, or listings but not one price row on the
+        # session, is missing data with a stated reason -- even
+        # when every stored partition is itself certified
+        # complete. (A holiday/weekend session reads the same
+        # way: no rows were observed, so completeness of that
+        # session is not asserted.)
+        if not details:
+            summary["missing_reason"] = "empty_universe_no_listings"
+        elif not summary["covered"]:
+            summary["missing_reason"] = "empty_session_no_price_rows"
+        else:
+            summary["missing_reason"] = None
+        summary["complete"] = (
+            incomplete == 0 and summary["missing_reason"] is None
+        )
+        # Reject evidence aggregated over incomplete partitions;
+        # counts sum to the rejected total by construction.
+        summary["rejected"] = sum(
+            item["rejected"] for item in incomplete_details
+        )
+        summary.update(
+            merge_reject_reason_counts(
+                item["reject_reason_counts"]
+                for item in incomplete_details
+            )
+        )
+        # Two-layer completeness: partition certification and
+        # session coverage are separate layers; overall complete
+        # requires both (an empty session fails layer 2 even
+        # when every partition passes layer 1).
+        summary["completeness_layers"] = {
+            "partitions": {
+                "complete": incomplete == 0,
+                "partitions_checked": partitions_checked,
+                "incomplete_partitions": incomplete,
+                "rejected": summary["rejected"],
+                "reject_reasons": summary["reject_reasons"],
+                "reject_reason_counts": summary[
+                    "reject_reason_counts"
+                ],
+            },
+            "session_coverage": {
+                "complete": summary["missing_reason"] is None,
+                "universe_total": summary["universe_total"],
+                "covered": summary["covered"],
+                "missing": summary["missing"],
+                "missing_reason": summary["missing_reason"],
+            },
+        }
         summary["explained_missing"] = sum(
             1 for d in details if d["missing_reason"]
         )
@@ -428,6 +527,13 @@ def coverage_report(day, provider="combined", env=None):
             "incomplete_partition_details"
         ],
         "complete": summary["complete"],
+        "missing_reason": summary.get("missing_reason"),
+        "rejected": summary.get("rejected", 0),
+        "reject_reasons": summary.get("reject_reasons", []),
+        "reject_reason_counts": summary.get(
+            "reject_reason_counts", {}
+        ),
+        "completeness_layers": summary.get("completeness_layers"),
         "live_collect": {
             "attempted": False,
             "blocked": bool(status["live_collect_blockers"]),
@@ -443,6 +549,9 @@ def coverage_report(day, provider="combined", env=None):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     if len(sys.argv) < 2:
         raise SystemExit("usage: universe.py YYYY-MM-DD [provider] [csv-path]")
     try:

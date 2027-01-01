@@ -32,7 +32,7 @@ def fetch(sql, ref):
     # Rate-limit respect: pace every request; curl retries transient
     # failures (including 429, honouring Retry-After) with backoff.
     time.sleep(1)
-    return subprocess.check_output(
+    result = subprocess.run(
         [
             "curl",
             "-qfsS",
@@ -47,8 +47,18 @@ def fetch(sql, ref):
             "--retry-delay",
             "8",
             url,
-        ]
+        ],
+        capture_output=True,
     )
+    if result.returncode != 0:
+        from us_equity_data_api.collectors.sec import (
+            source_unavailable_from_curl,
+        )
+
+        raise source_unavailable_from_curl(
+            result.stderr, "dolthub.com", result.returncode
+        )
+    return result.stdout
 
 
 def decode(raw, sql, ref):
@@ -245,6 +255,9 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
 
 
 def main():
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("session", type=date.fromisoformat, nargs="?")
     opts = p.parse_args()

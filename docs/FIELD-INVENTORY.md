@@ -1,7 +1,9 @@
-# Field inventory — US Equity Data API 1.0.0
+# Field inventory — US Equity Data API 1.2.0
 
 Per-dataset / per-endpoint inventory of every field this package serves,
-derived from the code at version 1.0.0 (`src/us_equity_data_api/version.py`)
+derived from the code at version 1.2.0 (`src/us_equity_data_api/version.py`),
+including the additive same-SIC peers-inputs expansion (§8), which is
+not yet in a numbered release
 and the pinned `openapi.json` (32 paths, 32 `GET` operations, no response
 schemas — `components.schemas` contains only `HTTPValidationError` /
 `ValidationError`, so response field names below come from the handlers,
@@ -140,12 +142,13 @@ make the denominator move whenever the source adds a key.
 | `GET /v1/evidence/{digest}` | §13.6 |
 
 Provider pinning: market reads require an explicit `provider` query
-parameter; the HTTP enum is `archive | massive | apple | dolt | combined`
-(`routes.ProviderParam`). `combined` is an explicit merge of
-`archive, dolt, apple` (plus `massive` only when
-`MASSIVE_DISPLAY_AUTHORIZED=yes`); rows are never deduplicated across
-providers and each row keeps its own `provider`. See §17 for the
-`twelvedata` discrepancy between client/provenance and the HTTP enum.
+parameter; the HTTP enum is
+`archive | massive | apple | dolt | twelvedata | combined`
+(`routes.ProviderParam`; `twelvedata` pinnable since 1.1.0).
+`combined` is an explicit merge of `archive, dolt, apple` (plus
+`massive` only when `MASSIVE_DISPLAY_AUTHORIZED=yes`; `twelvedata`
+is pinned-only, never in `combined`); rows are never deduplicated
+across providers and each row keeps its own `provider`.
 
 ## 1. Shared envelope: provenance / freshness / licence
 
@@ -531,9 +534,9 @@ dataset.) Prices/amounts are exact decimal strings, never binary floats.
 | `close` | string (decimal >0) | provider bar | never null on typed rows | input | input* |
 | `volume` | string (canonical exact decimal) | provider bar; fractional volume preserved digit-for-digit (e.g. Massive `32543793.168332`), integer volume as `"240"` never `240`/`"240.0"`, zero as `"0"`, never rounded, max 1e15 | never null on typed rows; an invalid legacy volume is served untouched (type unverified) rather than failing the read | input | input* |
 | `basis` | string \| null | legacy source wording verbatim (`unspecified`, `unverified`, `unadjusted`, `unknown`, …) | may be absent on snapshot CSV bars (§6.3); no reason sibling | input | N/A-candidate |
-| `adjustment_basis` | string enum \| null | `raw` \| `adjusted` \| `unknown`, from source metadata only, never inferred from price moves | null only on legacy/unenriched surfacing + `adjustment_basis_missing_reason="not_reported_by_source"`; typed rows always carry the enum | derived | N/A-candidate |
-| `adjustment_basis_source` | string | why that basis (per-provider text, §6.2) | absent when basis was surfaced as null | derived | N/A-candidate |
-| `adjustment_basis_missing_reason` | string | present only when `adjustment_basis` is null | absent otherwise | derived | — |
+| `adjustment_basis` | string enum | `raw` \| `adjusted` \| `unknown`, from source metadata only, never inferred from price moves | never null on a served price row since 1.1.0 (`surface_price_fields` canonicalises a stated/legacy basis, else stamps the provider metadata basis, else `unknown`; never `"unspecified"`) | derived | N/A-candidate |
+| `adjustment_basis_source` | string | why that basis (per-provider text, §6.2) | always present on a served price row | derived | N/A-candidate |
+| `adjustment_basis_missing_reason` | string | not served on price rows since 1.1.0 (surfacing removes it); only bundle corporate-action summary entries carry it (`"not_a_price_row"`, §8) | absent on price rows | derived | — |
 | `currency` | string (ISO 4217) \| null | stated by source/listing, else `USD` implied by known US MIC | null + `currency_reason` and `currency_missing_reason` (same value) | identity | input* |
 | `currency_basis` | string \| null | `stated_by_source` \| `stated_by_listing` \| `us_listing_exchange` | null when currency null | derived | — |
 | `currency_reason` | string \| null | e.g. `not_reported_by_source`, `not_stated_by_source_and_no_us_listing_known` | null when present | identity | — |
@@ -560,7 +563,8 @@ dataset.) Prices/amounts are exact decimal strings, never binary floats.
 | `identity_sources` | string[] | source URLs behind the identity join | never null after join | envelope | — |
 | `identity_conflicts` | object[] `{field, stated, listing}` | stated row value disagrees with listing (stated wins) | absent when no conflict | derived | — |
 | `missing_reason` | string \| null | source-stated reason, else `missing_fields:<list>`, else identity gap when currency/MIC/CIK missing or ambiguous | null when nothing material missing (share-class-only gap reports via identity fields, not here) | derived | — |
-| `provider` | string enum | row's own provider: `archive` \| `dolt` \| `apple` \| `massive` \| `twelvedata` (HTTP-pinnable since 1.1.0) | never null on market rows; absent on §12 snapshot bars | envelope | — |
+| `provider` | string enum \| null | row's own provider: `archive` \| `dolt` \| `apple` \| `massive` \| `twelvedata` (HTTP-pinnable since 1.1.0) | always present since 1.1.0; null + `provider_missing_reason` when no source states one (e.g. §12 snapshot bars), never invented | envelope | — |
+| `provider_missing_reason` | string \| null | derived | null when `provider` present; else `provider_not_stated_by_source` (or a source-stated reason) | envelope | — |
 | `source` / `source_url` | string (URL) | batch source URL | never null on market rows | envelope | — |
 | `digest` / `content_sha256` | string (hex) | batch raw-bytes digest | never null on market rows | envelope | — |
 | `retrieved_at` / `stored_at` | string (ISO 8601) | batch observed/stored stamp (same value on market rows) | never null on market rows | envelope | — |
@@ -601,9 +605,11 @@ Stored fields only: `symbol` (string), `currency` (fixed `"USD"`),
 `date` (ISO date), `open`/`high`/`low`/`close` (decimal strings as
 written in the file), `volume` (canonical exact decimal string). The
 route then applies the same identity join as §6.1 (identity fields,
-`adjustment_basis` surfaced as null + reason since no basis is stated,
-`missing_reason`, `identity_*`), but rows have **no** `provider`,
-`basis`, `missing`, batch `evidence`/`digest`/`complete` fields; the
+`provider:null` + `provider_missing_reason`, `adjustment_basis:
+"unknown"` with its source text since no basis is stated,
+`missing_reason`, `identity_*`), but rows have **no** stated
+`provider` value, `basis`, `missing`, batch
+`evidence`/`digest`/`complete` fields; the
 snapshot envelope (§1) applies instead. Response adds
 `identity_complete`, `identity_incomplete_count`, `identity_provenance`,
 and `source_last_available` = max bar date.
@@ -733,12 +739,15 @@ source_last_available, + licence fields}`, `missing_reason`,
 Market summary `data` (`routes._bundle_market_summary`, per
 symbol/provider, never merged): `provider` (string \| null),
 `provider_semantics` (string), `providers_included` (string[]),
-`by_symbol_provider[]` each `{symbol, provider, kind, count,
-first_date, last_date, source_last_available,
-source_last_available_date, retrieved_at, sources[], missing_reason}`
-plus, for prices only, price-freshness fields `{as_of, age_days,
-stale_threshold_days, stale, stale_reason}` (and
-`source_last_available_date` already listed);
+`by_symbol_provider[]` each `{symbol, provider,
+provider_missing_reason, kind, count, first_date, last_date,
+source_last_available, source_last_available_date, retrieved_at,
+sources[], missing_reason, complete, incomplete_partitions[]}`
+plus, for prices only, `adjustment_basis` + `adjustment_basis_source`
+and price-freshness fields `{as_of, age_days, stale_threshold_days,
+stale, stale_reason}`; corporate-action entries instead carry
+`adjustment_basis:null` + `adjustment_basis_missing_reason:
+"not_a_price_row"`;
 `incomplete_partitions[]` `{provider, kind, partition, rejected}`,
 `unverified_partitions[]` `{provider, kind, partition}`,
 `source_last_available_date` (date \| null), `stale` (bool \| null).
@@ -753,8 +762,51 @@ source, source_url, version:null, version_missing_reason}` or null +
 `industry_missing_reason="sic_not_stated_in_stored_submissions"`;
 `peers_inputs` is `{cik, tickers, sector:null, industry_code,
 industry_description, classification_system, classification_source,
-classification_version:null, note}` — identity inputs only, no ranking,
-scoring, or peer list is served.
+classification_version:null, note, candidate_universe,
+same_industry_candidates[], same_industry_candidate_count,
+same_industry_candidates_returned,
+same_industry_candidates_truncated,
+same_industry_candidates_missing_reason}` — identity inputs plus
+same-SIC peer candidates, no ranking or scoring.
+
+**Candidate universe scope (read before counting peers).** The SEC
+directory (`directory:US`) carries no SIC, so the only companies
+that can be classified are those with a stored submissions
+snapshot. `same_industry_candidates` is therefore scoped to the
+*ingested* universe, not the listed universe: a company whose
+submissions were never ingested cannot appear, however many listed
+companies share the SIC. Widening the candidate set is an ingest
+decision (collect submissions for more CIKs), not a serving
+decision. Each candidate is an exact SIC match (normalised
+zero-padded 4-digit comparison; the stored code is served as
+stored), self excluded, sorted by CIK (deterministic order, not a
+ranking), capped at 200 returned with
+`same_industry_candidate_count` giving the full match count and
+`same_industry_candidates_truncated` flagging the cap. Candidate
+fields: `cik, name, tickers[], exchanges[], industry_code,
+industry_description, classification_system:"SEC SIC",
+classification_source, classification_retrieved_at,
+classification_stored_at` (from the candidate's own submissions
+snapshot) plus the directory join `in_directory,
+directory_tickers[], directory_names[], directory_exchanges[]`
+(empty/`false` when the candidate is not in the directory — never
+invented). `candidate_universe` states the scope with counts:
+`{basis:"stored_submissions_snapshots_joined_to_directory",
+scope_note, stored_submissions_count, scanned_count,
+with_sic_count, without_sic_count, unreadable_count,
+directory_company_count,
+directory_companies_without_stored_submissions_count,
+missing_reason}`. A stored snapshot that fails verified read is
+counted in `unreadable_count` and skipped (universe
+`missing_reason="some_stored_submissions_unreadable_universe_incomplete"`),
+never guessed at and never fatal to the bundle.
+`same_industry_candidates_missing_reason` is
+`"industry_code_not_stored_for_company_cannot_match_peers"` when
+the company itself has no stored SIC (no scan is run),
+`"no_same_sic_company_in_stored_submissions_universe"` when the
+scan ran and matched nothing, else null. Section provenance
+`sources` includes the returned candidates' classification
+sources.
 
 | Bundle field | Class | Valuation |
 |---|---|---|
@@ -832,13 +884,22 @@ dataset.)
 
 `sources._funds()`: row shape is **header-driven** — keys are whatever
 the source `fields` array declares (≤32 fields, identifier-shaped
-names), values string \| number \| null (strings trimmed, empty →
-null). Code validates only: `cik` (positive int or digit string) and
-`symbol` (listing-symbol pattern) **when those keys exist**. The actual
-field list is not in code and is therefore **unverified** here; a
-manifest must enumerate it from a named stored snapshot, not from this
-document. Served via `GET /v1/data/funds/US` (§12) with snapshot
-envelope; no identity join is applied to funds rows.
+names, padding trimmed), values string \| number \| boolean \| null
+(strings trimmed, empty/placeholder `-`/`N/A` → null). Code validates
+only: `cik` (positive int; integral float / digit string normalised)
+and `symbol` (fund-symbol pattern) **when those keys exist**, in any
+header case. Individually bad records are **quarantined** with reason
+codes (`invalid_fund_row`, `invalid_fund_value:<field>`,
+`invalid_fund_cik`, `invalid_fund_symbol`) recorded in `rejects`
+(provider `sec`); the rest is served flagged `complete=false` with
+`rejected` + `reject_reasons` + `reject_reason_counts` (counts sum to
+`rejected`) and `missing_reason="quarantined_records_excluded"`.
+Schema-level invalidity, or every record quarantined, fails closed
+with the reasons stated. The actual field list is not in code and is
+therefore **unverified** here; a manifest must enumerate it from a
+named stored snapshot, not from this document. Served via
+`GET /v1/data/funds/US` (§12) with snapshot envelope; no identity join
+is applied to funds rows.
 
 ## 11. Listings, FINRA, insider, holdings, exposure, notices, signals, universe
 
@@ -872,7 +933,13 @@ split`\|`stock split`\|`merger`\|`redemption`\|`domicile`\|`dividend`\|
 (constructed TraderNews URL), `effective_date` (always null, no reason
 sibling), `status` (fixed `"notice_only"`). Class: input except
 `category`/`url` derived. Valuation: — (`effective_date` null is an
-honest not-stated, not an N/A candidate).
+honest not-stated, not an N/A candidate). If the source answers an
+HTTP error (e.g. 403), collection records
+`source_unavailable_http_<code>` as the job status and exits
+non-zero — never a silent empty success; `/v1/status` states it as
+`source_unavailable_reason` + `missing_reason` with
+`complete=false`, and any prior verified snapshot keeps serving,
+flagged.
 
 ### 11.3 FINRA (`finra:{date}`, Reg SHO daily short-volume file)
 
@@ -897,8 +964,10 @@ not exchange consolidated volume; do not equate it with price-row
 Wrapper: envelope (§1) + `summary` (below), `provider`,
 `providers_included`, `provider_semantics`, `include_incomplete`,
 `total`, `limit`, `offset`, `complete`, `incomplete_partitions`
-(**int count** in summary; wrapper list-or-count mirrors summary —
-check type before freezing, §17), `rows[]`, identity summary,
+(**int count**, kept for compatibility),
+`incomplete_partition_details` (list of partition dicts — the same
+list the 409 detail and `completeness.incomplete_partitions`
+carry), `rows[]`, identity summary,
 `source_url_missing_reason` (string, always present: multiple sources).
 409 `INCOMPLETE_PARTITIONS` by default (§0.4).
 
@@ -928,7 +997,8 @@ Summary: `as_of`, `provider`, `directory_timestamps` (string[]),
 `scope` (string), `source_last_available_date`,
 `source_last_available_dates`, `stale_source` (bool), `listings`,
 `distinct_symbols`, `archive_us_entries`, `symbols_with_prices`,
-`partitions_checked`, `incomplete_partitions` (int), counts `etf`,
+`partitions_checked`, `incomplete_partitions` (int count),
+`incomplete_partition_details` (list), `complete` (bool), counts `etf`,
 `unique_sec_match`, `facts_present`, `archive_symbol`, `price_on_date`,
 `any_event`, `missing_session_prices`, `universe_total`, `covered`,
 `missing`, `explained_missing`, `unexplained_missing`,
@@ -1168,7 +1238,8 @@ manifest should score these separately from missing inputs):
 statement `missing[]`, cost-of-revenue `selections` (status/selected/
 candidates/dispositions), reconcile group `status`/`value_conflict`,
 universe/gap summaries and `missing_reason` taxonomy, bundle section
-summaries + `incomplete_sections`, sector/peers honest nulls, macro
+summaries + `incomplete_sections`, sector honest nulls, same-SIC
+peer candidates + candidate-universe counts (§8), macro
 reference metadata, catalog/status/coverage/scheduler aggregates,
 evidence `verified`/`traceable`/fingerprints, FINRA `volume_integral`,
 dolt `activity`.
@@ -1215,7 +1286,9 @@ Also absent by design (not fields, do not put in any denominator):
 analyst estimates (`unsupported:["estimates"]`), price targets,
 ratings, sentiment/scores, adjusted close, dividend yield, market cap,
 shares outstanding on the statements surface, sector classification,
-peer lists/rankings, Fed statistical series, display/redistribution
+peer rankings/scores/selection (the same-SIC candidate list in
+§8 is unranked identity inputs only), Fed statistical series,
+display/redistribution
 rights.
 
 ## 16. Field counts per dataset (counting rule §0.5)
@@ -1239,7 +1312,7 @@ excluded except where listed, passthrough key sets excluded.
 | §4.4 | Cost-of-revenue selection entry (incl. candidate fields) | 14 |
 | §5.1 | Normalized filing row | 17 |
 | §5.2 | Symbol filing addition (`filing_url`) | 1 |
-| §6.1 | Price row (typed + join + market-record + licence; excl. 4 provider-specific locator/activity fields) | 57 |
+| §6.1 | Price row (typed + join + market-record + licence; excl. 4 provider-specific locator/activity fields) | 58 |
 | §6.3 | Snapshot CSV bar (stored) | 8 |
 | §6.4 | Combined group | 7 |
 | §7.1 | Corporate-action row | 15 table rows + identity/market-record sets from §6.1 |
@@ -1285,15 +1358,15 @@ Marked here rather than invented in the tables above:
    identity fields from the candidate, which can add `currency` to a
    split row. Exact per-provider behaviour was not executed; verify
    against a stored split before freezing.
-4. **Universe `incomplete_partitions` type.** Summary carries an int
-   count; the wrapper passes it through while `_envelope` expects a
-   list for `completeness.incomplete_partitions` (guarded to `[]` when
-   not a list). Top-level wrapper type (int vs list) is unverified
-   without running the route.
+4. **Universe `incomplete_partitions` type — resolved in 1.1.0.**
+   Summary and wrapper top level carry the int count (kept for
+   compatibility) plus `incomplete_partition_details` (list); the
+   409 detail and `completeness.incomplete_partitions` carry the
+   list shape. See §11.4.
 5. **Legacy rows.** Pre-migration / legacy stored rows can surface
    fields with different types (integer volume served untouched when
-   invalid, missing `missing`/`identity_missing_reasons`, null
-   `adjustment_basis`). Tables describe the typed contract plus the
+   invalid, missing `missing`/`identity_missing_reasons`; `provider` null +
+   reason and canonical `adjustment_basis` are always surfaced). Tables describe the typed contract plus the
    surfacing rules in `provenance.surface_price_fields`; the full
    legacy matrix was not executed.
 6. **Library-only surfaces not served over HTTP** (excluded from
@@ -1315,3 +1388,65 @@ Marked here rather than invented in the tables above:
 10. **Counts in §16** follow §0.5 and were tallied from the tables in
     this document; if a table row is added/removed, recount before
     freezing a denominator against them.
+
+## 18. Manifest categories (GOJO draft + review)
+
+Scoring-denominator rules for the manifest, recorded as specified.
+This section adds no fields and no data: the counts below are
+manifest fields, not new API surfaces, and the field tables above
+remain the inventory of what is served. The academic gate applies
+throughout — an explicit, stated N/A is different from a missing
+value, and nothing here licenses inventing a value to fill a field.
+
+| Category | Surface | Manifest fields |
+|---|---|---:|
+| Cat 1 | Identity | 300 |
+| Cat 2 | Statements (latest fiscal year) | — |
+| Cat 3 | Filings / evidence | 120 |
+| Cat 4 | Prices (latest completed session) | 330 |
+| Cat 5 | Partitions | — |
+| Cat 6 | Peers (peer-derivation only) | 90 |
+| Cat 7 | Bundle | 8 × 30 = 240, plus 3 macro |
+| Cat 8 | Contract | 7 items |
+
+Rules per category:
+
+- **Cat 1 — Identity (300).** Identity fields as inventoried above
+  (§§1.1, 2, 3). SIC belongs to this category (see Cat 6).
+- **Cat 2 — Statements, latest fiscal year.** Scored on the latest
+  FY. A cost-of-revenue result of `AMBIGUOUS` or `NOT_REPORTED` is
+  scored incorrect, not excused as N/A. `AssetsCurrent` /
+  `LiabilitiesCurrent` are explicit N/A for financials — SIC
+  6000–6999 — and must be stated as N/A, not left as a silent gap.
+  Dividends, share repurchase and `LongTermDebt` are conditional
+  N/A: N/A only where the stated condition holds, otherwise a real
+  gap. Conflicting aliases resolve to ambiguous, never to a picked
+  winner; summed aliases are used only where no reported total
+  exists.
+- **Cat 3 — Filings / evidence (120).** Filing rows and their
+  evidence/provenance fields (§§5, 13.6).
+- **Cat 4 — Prices (330), latest completed session.** Prices are
+  as of the latest completed session; an earlier session's row is
+  not carried forward as current. For a multi-instrument CIK,
+  `symbol=` is required (or `instrument_id=`): without a selector
+  the CIK price read is 409 `AMBIGUOUS_INSTRUMENT` with candidates,
+  and no instrument is picked silently.
+- **Cat 5 — Partitions, two-layer.** Partition completeness is
+  assessed in two layers, not as a single present/absent flag;
+  an incomplete partition is flagged incomplete (§11.4), never
+  presented as complete.
+- **Cat 6 — Peers (90), peer-derivation only.** Scored on the
+  peer-derivation inputs only (§8: unranked same-SIC candidates and
+  their stated candidate universe). No SIC double count: SIC is
+  counted under Cat 1 identity, not again here.
+- **Cat 7 — Bundle, 8 × 30 = 240 + 3 macro.** "Complete" means
+  every section is present **and** completeness is stated. A bundle
+  that is incomplete by design is scored on the truthfulness of its
+  stated completeness, not as if it had claimed to be complete.
+- **Cat 8 — Contract (7 items).** An empty universe is not
+  complete. A source-unavailable result must carry its stated
+  reason; an unexplained absence is not a stated unavailability.
+- **Shares outstanding.** `dei:EntityCommonStockSharesOutstanding`
+  is an input field, N/A in round 1. It is not a statements-surface
+  field (§15); its absence in round 1 is the stated N/A, not a gap
+  to fill by derivation.

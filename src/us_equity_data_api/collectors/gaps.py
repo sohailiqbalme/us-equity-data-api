@@ -285,7 +285,13 @@ def investigate(day):
                     if i["dataset"] == "listings" and i["identity"] == "nasdaq"
                 ),
             }
-        detail.update(instrument_identity(ticker, row["venue"]))
+        detail.update(instrument_identity(
+            ticker, row["venue"],
+            share_class=row.get("share_class"),
+            share_class_source=row.get("share_class_source"),
+            share_class_evidence=row.get("share_class_evidence"),
+            share_class_reason=row.get("share_class_reason"),
+        ))
         detail.update(identity_completeness(detail))
         details.append(detail)
     require(len(details) == summary["missing_session_prices"])
@@ -300,6 +306,14 @@ def investigate(day):
         "complete": summary.get(
             "complete", not summary.get("incomplete_partitions")
         ),
+        "missing_reason": summary.get("missing_reason")
+        or ("no_price_observed_for_session" if details else None),
+        "rejected": summary.get("rejected", 0),
+        "reject_reasons": summary.get("reject_reasons", []),
+        "reject_reason_counts": summary.get(
+            "reject_reason_counts", {}
+        ),
+        "completeness_layers": summary.get("completeness_layers"),
         "incomplete_partitions": summary.get("incomplete_partitions", 0),
         "incomplete_partition_details": summary.get(
             "incomplete_partition_details", []
@@ -351,6 +365,9 @@ def write_gap_csv(rows, stream):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("session", type=date.fromisoformat)
     p.add_argument("--stored", action="store_true")

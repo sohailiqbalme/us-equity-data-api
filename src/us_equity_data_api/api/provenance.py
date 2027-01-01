@@ -24,7 +24,16 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
-from us_equity_data_api.collectors.sec import LEGACY_NORMALIZER, NORMALIZER, connect, parse, table_columns
+from us_equity_data_api.collectors.sec import (
+    LEGACY_NORMALIZER,
+    NORMALIZER,
+    connect,
+    merge_reject_reason_counts,
+    parse,
+    parse_with_quarantine,
+    reject_reason_fields,
+    table_columns,
+)
 
 RULES = NORMALIZER
 VERIFICATION = "local content digest and replay only; origin not authenticated"
@@ -104,20 +113,32 @@ def licence_fields(source=None, provider=None):
     }
 
 
-def completeness_fields(complete, incomplete_partitions=None, reason=None):
-    """Completeness block: True/False, or None when not asserted."""
+def completeness_fields(complete, incomplete_partitions=None, reason=None,
+                        layers=None):
+    """Completeness block: True/False, or None when not asserted.
+
+    Two-layer completeness: ``layers`` keeps the layers separate
+    (e.g. verification vs partition certification, partitions vs
+    session coverage, snapshot integrity vs record quarantine)
+    so a pass on one layer never reads as a pass on the other;
+    the top-level ``complete`` is the conjunction the caller
+    computed, never a single layer relabelled.
+    """
     if complete is None:
         status = "unknown"
     elif complete:
         status = "complete"
     else:
         status = "incomplete"
-    return {
+    block = {
         "complete": complete,
         "status": status,
         "incomplete_partitions": incomplete_partitions or [],
         "reason": reason,
     }
+    if layers is not None:
+        block["layers"] = layers
+    return block
 
 
 def _canonical_volume(value):
@@ -347,6 +368,7 @@ def verified_read(kind, key):
         cached = _cache.get(cache_key)
         if cached is not None:
             _cache.move_to_end(cache_key)
+    quarantine = list(cached) if isinstance(cached, list) else []
     if cached is not None:
         try:
             data = json.loads(
@@ -365,21 +387,32 @@ def verified_read(kind, key):
                     ValueError(name)
                 ),
             )
-            replayed = parse(kind, key, raw)
+            replayed, quarantine = parse_with_quarantine(kind, key, raw)
         except HTTPException:
             raise
         except Exception:
             raise HTTPException(503, "EVIDENCE_MISMATCH")
         require(replayed == data)
         with _cache_lock:
-            _cache[cache_key] = True
+            # Cache the quarantine evidence with the replay proof
+            # so cached reads flag identically.
+            _cache[cache_key] = list(quarantine)
             _cache.move_to_end(cache_key)
             while len(_cache) > _CACHE_MAX:
                 _cache.popitem(last=False)
+    reject_fields = reject_reason_fields(
+        [reason for _locator, reason in quarantine]
+    )
+    quarantined = len(quarantine)
     return {
         "source": url,
         "source_url": url,
         "sources": [url] if url else [],
+        # Quarantined records (funds): the rest is served, flagged
+        # incomplete with consistent reject reasons/counts.
+        "complete": False if quarantined else None,
+        "rejected": quarantined,
+        **reject_fields,
         # retrieved_at is the stored retrieval time, None when unknown
         # (local file or pre-migration row); stored_at is save time.
         "retrieved_at": retrieved_at,
@@ -388,16 +421,46 @@ def verified_read(kind, key):
         ),
         "stored_at": stamp,
         "source_last_available": stamp,
-        "missing_reason": None,
+        "missing_reason": (
+            "quarantined_records_excluded" if quarantined else None
+        ),
         "source_revision": revision,
         "source_sha256": digest,
         "content_sha256": digest,
-        # Snapshot integrity is verified by replay; whether the
-        # source's own coverage was complete is not asserted here.
+        # Two layers: snapshot integrity is verified by replay;
+        # record quarantine is stated separately. Source coverage
+        # completeness is not asserted here, and quarantined
+        # records make the served rest incomplete, never complete.
         "completeness": completeness_fields(
-            None,
-            reason="snapshot integrity verified; source coverage "
-            "completeness not asserted",
+            False if quarantined else None,
+            [
+                {
+                    "provider": "sec",
+                    "kind": kind,
+                    "partition": key,
+                    "rejected": quarantined,
+                    **reject_fields,
+                    "reason": "quarantined_records_excluded",
+                }
+            ] if quarantined else [],
+            reason=(
+                "quarantined records excluded; served rest is "
+                "incomplete"
+                if quarantined
+                else "snapshot integrity verified; source coverage "
+                "completeness not asserted"
+            ),
+            layers={
+                "snapshot_integrity": {
+                    "complete": True,
+                    "reason": "stored bytes replay to served body",
+                },
+                "record_quarantine": {
+                    "complete": not quarantined,
+                    "rejected": quarantined,
+                    **reject_fields,
+                },
+            },
         ),
         **licence_fields(url),
         "data": data,
@@ -437,6 +500,7 @@ def receipt(digest):
                     (digest,),
                 ).fetchone()
             batches = []
+            reject_reasons_by_partition = {}
             batch_columns = table_columns(db, "batches")
             if batch_columns:
                 verified_columns = table_columns(db, "verified_batches")
@@ -466,6 +530,20 @@ def receipt(digest):
                     WHERE b.digest=? ORDER BY b.provider,b.kind,b.partition""",
                     (digest,),
                 ).fetchall()
+                rejects_columns = table_columns(db, "rejects")
+                if rejects_columns and batches:
+                    reason_expr = (
+                        "reason" if "reason" in rejects_columns
+                        else "NULL"
+                    )
+                    for provider, kind, partition, reason, count in db.execute(
+                        f"SELECT provider,kind,partition,{reason_expr},"
+                        "count(*) FROM rejects GROUP BY "
+                        f"provider,kind,partition,{reason_expr}"
+                    ):
+                        reject_reasons_by_partition.setdefault(
+                            (provider, kind, partition), []
+                        ).extend([reason] * count)
             snapshot_meta = None
             snap_columns = table_columns(db, "snapshots")
             if archive_rows and snap_columns:
@@ -565,9 +643,17 @@ def receipt(digest):
         incomplete = []
         unknown = False
         total_rejected = 0
+        count_maps = []
         for row in batches:
             rejected = max(row[8] or 0, row[10] or 0)
             total_rejected += rejected
+            fields = reject_reason_fields(
+                reject_reasons_by_partition.get(
+                    (row[0], row[1], row[2]), []
+                ),
+                rejected,
+            )
+            count_maps.append(fields["reject_reason_counts"])
             if row[9] is None:
                 unknown = True
                 continue
@@ -579,30 +665,110 @@ def receipt(digest):
                         "kind": row[1],
                         "partition": row[2],
                         "rejected": rejected,
+                        **fields,
+                        "completeness_layers": {
+                            "verification": {
+                                "complete": row[9] == digest,
+                                "verified": True,
+                                "digest_match": row[9] == digest,
+                            },
+                            "partition": {
+                                "complete": bool(
+                                    complete and not rejected
+                                ),
+                                "rejected": rejected,
+                                **fields,
+                            },
+                        },
                         "reason": "partition_incomplete",
                     }
                 )
+        result["rejected"] = total_rejected
+        result.update(merge_reject_reason_counts(count_maps))
+        layers = {
+            "verification": {
+                "complete": not unknown,
+                "reason": (
+                    "no partition completeness record"
+                    if unknown
+                    else "partition digest verified"
+                ),
+            },
+            "partition": {
+                "complete": not incomplete and not total_rejected,
+                "rejected": total_rejected,
+                "reject_reasons": result["reject_reasons"],
+                "reject_reason_counts": result[
+                    "reject_reason_counts"
+                ],
+            },
+        }
         if incomplete:
             result["complete"] = False
-            result["rejected"] = total_rejected
             result["completeness"] = completeness_fields(
                 False,
                 incomplete,
                 "partition certified incomplete; rejected rows excluded",
+                layers=layers,
             )
         elif unknown:
             result["completeness"] = completeness_fields(
                 None,
                 reason="no partition completeness record for this receipt",
+                layers=layers,
             )
         else:
             result["complete"] = True
-            result["rejected"] = total_rejected
-            result["completeness"] = completeness_fields(True)
+            result["completeness"] = completeness_fields(
+                True, layers=layers
+            )
     else:
-        result["completeness"] = completeness_fields(
-            None, reason="no partition completeness record for this receipt"
-        )
+        # Snapshot receipt (e.g. funds): quarantined records make
+        # the served rest incomplete with stated reasons.
+        quarantine = []
+        if archive_rows:
+            try:
+                _data, quarantine = parse_with_quarantine(
+                    dataset, key, raw
+                )
+            except Exception:
+                quarantine = []
+        if quarantine:
+            fields = reject_reason_fields(
+                [reason for _locator, reason in quarantine]
+            )
+            result["complete"] = False
+            result["rejected"] = len(quarantine)
+            result.update(fields)
+            result["missing_reason"] = "quarantined_records_excluded"
+            result["completeness"] = completeness_fields(
+                False,
+                [
+                    {
+                        "provider": "sec",
+                        "kind": dataset,
+                        "partition": key,
+                        "rejected": len(quarantine),
+                        **fields,
+                        "reason": "quarantined_records_excluded",
+                    }
+                ],
+                "quarantined records excluded; served rest is "
+                "incomplete",
+                layers={
+                    "snapshot_integrity": {"complete": True},
+                    "record_quarantine": {
+                        "complete": False,
+                        "rejected": len(quarantine),
+                        **fields,
+                    },
+                },
+            )
+        else:
+            result["completeness"] = completeness_fields(
+                None,
+                reason="no partition completeness record for this receipt",
+            )
     host = _hostname(source)
     if host == "dolthub.com" or host.endswith(".dolthub.com"):
         result["pages"] = _dolt_pages(raw)
@@ -820,7 +986,12 @@ def check_partitions(db, partition_keys):
     """Per-partition certification status for specific partitions.
 
     Returns {(provider, kind, partition): {exists, verified,
-    digest_match, complete, rejected, digest}}. Never raises for a
+    digest_match, complete, rejected, reject_reasons,
+    reject_reason_counts, completeness_layers, digest}}.
+    Two-layer completeness: layer 1 verification (exists /
+    verified / digest_match), layer 2 partition certification
+    (complete flag + rejected rows with reasons); ``complete``
+    is only true when both layers pass. Never raises for a
     missing/mismatched partition; callers decide (read paths 503 on
     unverified or digest-mismatched contributing partitions, and flag
     incomplete ones). This replaces the old all-provider certified()
@@ -841,8 +1012,11 @@ def check_partitions(db, partition_keys):
             "digest_match": False,
             "complete": False,
             "rejected": 0,
+            "reject_reasons": [],
+            "reject_reason_counts": {},
             "digest": None,
         }
+        recorded_reasons = []
         if batch_columns:
             try:
                 batch = db.execute(
@@ -880,16 +1054,61 @@ def check_partitions(db, partition_keys):
                         # count even when a legacy/manual verified row
                         # claims complete with rejected=0; universe
                         # audit has always counted them this way.
-                        count = db.execute(
-                            "SELECT count(*) FROM rejects WHERE "
-                            "provider=? AND kind=? AND partition=?",
+                        # Reasons come from the same rows, so counts
+                        # stay consistent with the rejected total.
+                        reason_expr = (
+                            "reason" if "reason" in rejects_columns
+                            else "NULL"
+                        )
+                        for reason, count in db.execute(
+                            f"SELECT {reason_expr},count(*) FROM rejects "
+                            "WHERE provider=? AND kind=? AND partition=? "
+                            f"GROUP BY {reason_expr}",
                             key,
-                        ).fetchone()[0]
-                        entry["rejected"] = max(entry["rejected"], count)
+                        ):
+                            recorded_reasons.extend(
+                                [reason] * count
+                            )
+                        entry["rejected"] = max(
+                            entry["rejected"], len(recorded_reasons)
+                        )
                     if entry["rejected"]:
                         entry["complete"] = False
             except sqlite3.Error:
                 raise HTTPException(503, "EVIDENCE_MISMATCH")
+        entry.update(
+            reject_reason_fields(recorded_reasons, entry["rejected"])
+        )
+        verification_complete = bool(
+            entry["exists"]
+            and entry["verified"]
+            and entry["digest_match"]
+        )
+        partition_complete = bool(
+            entry["complete"] and not entry["rejected"]
+        )
+        entry["completeness_layers"] = {
+            "verification": {
+                "complete": verification_complete,
+                "exists": entry["exists"],
+                "verified": entry["verified"],
+                "digest_match": entry["digest_match"],
+            },
+            "partition": {
+                "complete": partition_complete,
+                "rejected": entry["rejected"],
+                "reject_reasons": entry["reject_reasons"],
+                "reject_reason_counts": entry[
+                    "reject_reason_counts"
+                ],
+            },
+        }
+        # Overall complete requires both layers; a verified but
+        # rejected-row partition and an unverified partition are
+        # both incomplete, for different stated reasons.
+        entry["complete"] = bool(
+            verification_complete and partition_complete
+        )
         result[(provider, kind, partition)] = entry
     return result
 
@@ -941,6 +1160,10 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
     meta = {
         "complete": True,
         "incomplete_partitions": [],
+        "rejected": 0,
+        "reject_reasons": [],
+        "reject_reason_counts": {},
+        "missing_reason": "no_observations_for_provider_in_range",
         "provider": provider,
         "providers_included": list(names),
     }
@@ -1029,6 +1252,15 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
                         "kind": key[1],
                         "partition": key[2],
                         "rejected": entry["rejected"],
+                        "reject_reasons": entry.get(
+                            "reject_reasons", []
+                        ),
+                        "reject_reason_counts": entry.get(
+                            "reject_reason_counts", {}
+                        ),
+                        "completeness_layers": entry.get(
+                            "completeness_layers"
+                        ),
                         "reason": (
                             "partition_incomplete"
                             if verified_ok
@@ -1086,6 +1318,18 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
         entry = status.get((row[4], row[6], row[5])) or {}
         record_row = (*row[:8], entry.get("complete"), row[9])
         records.append(market_record(record_row))
+    meta["rejected"] = sum(
+        item["rejected"] for item in meta["incomplete_partitions"]
+    )
+    meta.update(
+        merge_reject_reason_counts(
+            item["reject_reason_counts"]
+            for item in meta["incomplete_partitions"]
+        )
+    )
+    meta["missing_reason"] = (
+        "no_observations_for_provider_in_range" if not total else None
+    )
     return records, total, meta
 
 

@@ -152,6 +152,9 @@ def copy_database(source, destination):
 
 
 def main(argv=None):
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     parser = argparse.ArgumentParser(
         description="Verify stored source bytes against a copy of the database."
     )

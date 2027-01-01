@@ -10,7 +10,11 @@ GOJO actually sent.
 import json
 import unittest
 
-from us_equity_data_api.collectors.sources import listings, parse_extra
+from us_equity_data_api.collectors.sources import (
+    listings,
+    parse_extra,
+    parse_extra_quarantine,
+)
 
 
 def bls(rows, series="CUUR0000SA0", status="REQUEST_SUCCEEDED"):
@@ -244,8 +248,13 @@ class Funds(unittest.TestCase):
         rows = parse_extra("funds", "US", funds(FUND_FIELDS, [row]))
         self.assertEqual(rows[0]["cik"], 2110)
         bad = [2110.5, "S000009184", "C000024954", "LACAX"]
-        with self.assertRaises(ValueError):
-            parse_extra("funds", "US", funds(FUND_FIELDS, [bad]))
+        # Bad record quarantined with a reason; no rest to serve
+        # here, so the row list is empty (caller fails closed).
+        rows, quarantine = parse_extra_quarantine(
+            "funds", "US", funds(FUND_FIELDS, [bad])
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(quarantine, [(0, "invalid_fund_cik")])
 
     def test_added_field_with_hyphenated_name_and_long_value(self):
         rows = parse_extra(
@@ -264,19 +273,23 @@ class Funds(unittest.TestCase):
                 "funds", "US", funds(FUND_FIELDS + ["symbol"],
                                      [FUND_ROW + ["ABCX"]])
             )
-        with self.assertRaises(ValueError):  # nested value, flat schema
-            parse_extra(
-                "funds", "US",
-                funds(FUND_FIELDS + ["meta"], [FUND_ROW + [{"a": 1}]]),
+        # Record-level badness quarantines with a stated reason
+        # and the rest is served; it never kills the collector
+        # and the bad record is never served.
+        for fields, bad, reason in (
+            (FUND_FIELDS + ["meta"], FUND_ROW + [{"a": 1}],
+             "invalid_fund_value:meta"),  # nested value, flat schema
+            (FUND_FIELDS, [2110], "invalid_fund_row"),  # width
+            (FUND_FIELDS, [2110, "S1", "C1", "=cmd"],
+             "invalid_fund_symbol"),  # formula-leading symbol
+        ):
+            good = FUND_ROW + (["ok"] if len(fields) > 4 else [])
+            rows, quarantine = parse_extra_quarantine(
+                "funds", "US", funds(fields, [good, bad])
             )
-        with self.assertRaises(ValueError):  # row width mismatch
-            parse_extra("funds", "US", funds(FUND_FIELDS, [[2110]]))
-        with self.assertRaises(ValueError):  # formula-leading symbol
-            parse_extra(
-                "funds", "US",
-                funds(FUND_FIELDS,
-                      [[2110, "S1", "C1", "=cmd"]]),
-            )
+            self.assertEqual(len(rows), 1, reason)
+            self.assertEqual(rows[0]["symbol"], "LACAX")
+            self.assertEqual(quarantine, [(1, reason)])
 
 
 FINRA_HEADER = (

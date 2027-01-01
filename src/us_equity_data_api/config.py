@@ -1,12 +1,17 @@
 """Central configuration: .env loading and name-only validation.
 
-Stdlib only -- no new dependency. Entry points (``serve.py`` and
-``us_equity_data_api.py``) call :func:`load_dotenv` once at startup;
-direct collector scripts (``ingest.py``, ``market.py``, ...) read the
-process environment as before, so run them through
-``python -m us_equity_data_api collect ...`` (or export the variables
-yourself) if you want ``.env`` values picked up for them. Child
-processes spawned by the entry point inherit the loaded environment.
+Stdlib only -- no new dependency. Every entry point calls
+:func:`load_dotenv` once at startup: serve/cli directly, and every
+collector/entry module (``collectors.sec``/``feeds``/``market``/
+``dolt``/``twelvedata``/``archive``/``gaps``/``issuer``/
+``universe``/``previous_session``/``massive``, refresh, scheduler,
+accuracy, storage.backup, verification.*) via
+``collectors.sec.load_env()``, which also re-resolves the database
+path. A direct ``python -m us_equity_data_api.collectors.feeds
+funds US`` therefore picks up ``.env`` exactly like serve does.
+Modules given an explicit ``env`` mapping (tests) use it as given
+and do not load the file. Child processes inherit the loaded
+environment.
 
 Rules that matter for secrets:
 

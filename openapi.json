@@ -3,7 +3,7 @@
   "info": {
     "title": "US Equity Data API",
     "description": "Read-only US equity reference, filings and market data with per-response provenance (source_url/sources, retrieved_at, freshness, completeness, content hash).\n\nProvider pinning: market reads require an explicit provider parameter; there is no silent default. provider=combined is an explicit opt-in merge of the providers listed in providers_included, with each row keeping its own provider; rows are never silently merged or deduplicated across providers. Incomplete partitions are rejected by default with 409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to receive the rows flagged complete=false instead.\n\nCIK-first contract: /v1/companies/{cik}/... mirrors the symbol routes (facts, submissions, profile, prices, corporate-actions, filings, bundle); /v1/companies is the paginated directory. Symbol routes include the resolved CIK and instrument_id. An ambiguous symbol/share class is 409 AMBIGUOUS_SYMBOL with a candidates list, never a silent pick. Price rows are identity-joined from directory/listings (currency, exchange_mic, instrument_id, share_class, cik); unenrichable rows carry identity_complete=false with identity_missing_reason and are never relabelled.\n\nLicence scope: academic purposes, not production. usage_scope=academic by default (allowed: academic, research, internal); live_use_allowed=false and valuation_eligible=false in every response. No production use is claimed or granted. Academic, research or internal use only. Not for live trading, valuation, display or redistribution; valuation_eligible is always false, live_use_allowed is always false, and no display rights are granted by this API. The source's own licence terms govern any further use; supervisor or institutional permission to collect does not override source terms.",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "paths": {
     "/healthz": {
@@ -2454,10 +2454,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Instrument selector when the CIK has several tickers",
+              "description": "Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates",
               "title": "Symbol"
             },
-            "description": "Instrument selector when the CIK has several tickers"
+            "description": "Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates"
           },
           {
             "name": "instrument_id",
@@ -2645,10 +2645,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Instrument selector when the CIK has several tickers",
+              "description": "Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates",
               "title": "Symbol"
             },
-            "description": "Instrument selector when the CIK has several tickers"
+            "description": "Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates"
           },
           {
             "name": "instrument_id",
@@ -2950,7 +2950,7 @@
     "/v1/companies/{cik}/bundle": {
       "get": {
         "summary": "Company Bundle",
-        "description": "Complete single-source company bundle by CIK.\n\nSections: profile, listings/instruments, facts/statements\nsummary, filings, prices summary, corporate actions,\nsector/industry (peers identity inputs only, no ranking or\nscoring) and macro references (Treasury/BLS/Fed). Every\nsection carries completeness, freshness, provenance and\nmissing_reason; a missing section is flagged, never invented.\n404 only when nothing at all is stored for the CIK. Academic\nscope only: usage_scope=academic, live_use_allowed=false,\nvaluation_eligible=false; no production use is claimed.",
+        "description": "Complete single-source company bundle by CIK.\n\nSections: profile, listings/instruments, facts/statements\nsummary, filings, prices summary, corporate actions,\nsector/industry (peers identity inputs plus same-SIC candidates\nfrom the stored submissions universe, no ranking or scoring)\nand macro references (Treasury/BLS/Fed). Every\nsection carries completeness, freshness, provenance and\nmissing_reason; a missing section is flagged, never invented.\n404 only when nothing at all is stored for the CIK. Academic\nscope only: usage_scope=academic, live_use_allowed=false,\nvaluation_eligible=false; no production use is claimed.",
         "operationId": "company_bundle_v1_companies__cik__bundle_get",
         "parameters": [
           {

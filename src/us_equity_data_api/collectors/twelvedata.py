@@ -133,7 +133,7 @@ def fetch(url, key):
     """One paced-by-caller GET; key via stdin header, never argv."""
     _check_url(url)
     try:
-        return subprocess.check_output(
+        result = subprocess.run(
             [
                 "curl",
                 "-q",
@@ -156,10 +156,20 @@ def fetch(url, key):
                 url,
             ],
             input=("Authorization: apikey " + key + "\n").encode(),
+            capture_output=True,
         )
     except subprocess.SubprocessError:
         # No URL/key in the error: name the failure only.
         raise RuntimeError("twelvedata request failed") from None
+    if result.returncode != 0:
+        from us_equity_data_api.collectors.sec import (
+            source_unavailable_from_curl,
+        )
+
+        raise source_unavailable_from_curl(
+            result.stderr, "api.twelvedata.com", result.returncode
+        )
+    return result.stdout
 
 
 def _bar(symbol, day, value, meta):
@@ -305,11 +315,18 @@ def collect(symbols, store=put, fetch_fn=None, sleep=time.sleep, env=None,
 
 def sync(symbols, **kwargs):
     """Locking entry point (collect --source twelvedata mapping)."""
+    if "env" not in kwargs:
+        from us_equity_data_api.collectors.sec import load_env
+
+        load_env()  # .env on start; explicit env used as given
     with writer_lock():
         return collect(symbols, **kwargs)
 
 
 def main(argv=None):
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     parser = argparse.ArgumentParser(
         description="Collect Twelve Data daily bars (own key, academic use)"
     )

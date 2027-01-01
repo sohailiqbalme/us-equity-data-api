@@ -80,5 +80,8 @@ def apple(raw, store=put):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     with writer_lock():
         apple(get(APPLE))

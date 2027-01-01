@@ -1020,6 +1020,8 @@ class Scheduler:
 
 
 def main(argv=None, env=None, runner=None, now_fn=None, state_path=None):
+    if env is None:
+        ingest.load_env()  # .env on start; explicit env used as given
     parser = argparse.ArgumentParser(
         description="Built-in scheduler for the data collectors."
     )

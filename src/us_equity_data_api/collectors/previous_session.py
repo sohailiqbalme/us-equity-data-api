@@ -126,6 +126,9 @@ def compare(day, prior, folder, loader=fetch):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("day", type=date.fromisoformat)
     p.add_argument("prior", type=date.fromisoformat)

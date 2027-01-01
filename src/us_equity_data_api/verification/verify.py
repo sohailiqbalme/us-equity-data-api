@@ -12,6 +12,9 @@ from us_equity_data_api.verification._common import api_key_from_env, base_url_f
 
 
 def main():
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     key = api_key_from_env()
     symbol = quote_segment("AAPL")
     paths = [

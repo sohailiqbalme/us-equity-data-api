@@ -754,11 +754,47 @@ def _signals(key, obj):
     return list(out.values())
 
 
-def _funds(obj):
+# Fund tickers use the listing alphabet plus underscore (some
+# vendors write class/preferred separators that way); the first
+# character stays alphanumeric, so a symbol is never
+# spreadsheet-formula-leading.
+_FUND_SYMBOL_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9.$\-_/+=^#%*@!:'~]{0,23}$"
+)
+# Explicit "not stated" markers a source/adapter may write where a
+# ticker or CIK is absent. They are missing data (null), never a
+# symbol/CIK and never a reason to reject the whole file.
+_FUND_MISSING_MARKERS = {"-", "--", "n/a", "null", "none"}
+
+
+def _funds(obj, quarantine=None):
+    """Funds rows, quarantining individually bad records.
+
+    Schema-level problems (not an object, bad/duplicate fields,
+    data not a list, oversize) still raise: no record can be
+    identified, so there is no "rest" to serve. A bad *record*
+    (row shape, value type, CIK, symbol) is quarantined with a
+    reason code -- appended to ``quarantine`` as
+    ``(row_index, reason)`` when a list is passed -- and the
+    remaining records are served, flagged incomplete by the
+    caller (reject_reasons / reject_reason_counts). One bad
+    record never kills the whole collector where the rest is
+    identifiable. If every record is quarantined the result is
+    empty and the caller fails closed with the reasons stated.
+    """
     if not isinstance(obj, dict):
         raise ValueError("invalid funds payload")
-    fields = obj.get("fields")
+    raw_fields = obj.get("fields")
     data = obj.get("data")
+    # Field names may be padded by a re-serialising adapter; the
+    # trimmed name is the field. Duplicates (including ones that
+    # differ only by case, which would make cik/symbol validation
+    # ambiguous) stay rejected.
+    fields = (
+        [f.strip() if isinstance(f, str) else f for f in raw_fields]
+        if isinstance(raw_fields, list)
+        else raw_fields
+    )
     if (
         not isinstance(fields, list)
         or not fields
@@ -768,40 +804,116 @@ def _funds(obj):
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", f)
             for f in fields
         )
-        or len(set(fields)) != len(fields)
+        or len({f.lower() for f in fields}) != len(fields)
         or not isinstance(data, list)
         or len(data) > MAX_ROWS
     ):
-        raise ValueError("invalid funds schema")
+        raise ValueError(
+            "invalid funds schema (fields="
+            + (
+                ",".join(str(f) for f in fields)
+                if isinstance(fields, list)
+                else type(fields).__name__
+            )
+            + f", data_rows={len(data) if isinstance(data, list) else 'not-a-list'})"
+        )
+    # cik/symbol validation applies whatever case the header uses;
+    # the header's own spelling is preserved in the stored row.
+    cik_field = next((f for f in fields if f.lower() == "cik"), None)
+    symbol_field = next(
+        (f for f in fields if f.lower() == "symbol"), None
+    )
     rows = []
     seen = set()
-    for entry in data:
-        if not isinstance(entry, list) or len(entry) != len(fields):
-            raise ValueError("invalid funds row")
-        record = dict(zip(fields, entry, strict=True))
-        for name, value in record.items():
-            if isinstance(value, str):
-                record[name] = _text(value, name, 2048, required=False)
-            elif value is not None and (
-                isinstance(value, bool) or not isinstance(value, (int, float))
+    for index, entry in enumerate(data):
+        # Quarantine reasons name the field, never the value, so
+        # a failing upstream file can be pinpointed from the
+        # collector log / status surface alone.
+        reason = None
+        if isinstance(entry, dict):
+            # A row re-serialised as an object keyed by the header:
+            # unknown keys are ambiguous; a missing key is not
+            # stated, i.e. null.
+            keyed = {}
+            for key, value in entry.items():
+                name = key.strip() if isinstance(key, str) else key
+                if name not in fields or name in keyed:
+                    reason = "invalid_fund_row"
+                    break
+                keyed[name] = value
+            record = {f: keyed.get(f) for f in fields}
+        elif isinstance(entry, list) and len(entry) == len(fields):
+            record = dict(zip(fields, entry, strict=True))
+        else:
+            record, reason = None, "invalid_fund_row"
+        if reason is None:
+            for name, value in record.items():
+                if isinstance(value, str):
+                    try:
+                        record[name] = _text(
+                            value, name, 2048, required=False
+                        )
+                    except ValueError:
+                        reason = f"invalid_fund_value:{name}"
+                        break
+                elif isinstance(value, bool):
+                    # A boolean is a legitimate JSON scalar for an
+                    # added header field (e.g. a flag); it is
+                    # never a CIK or a symbol.
+                    if name in (cik_field, symbol_field):
+                        reason = f"invalid_fund_value:{name}"
+                        break
+                elif value is not None and not isinstance(
+                    value, (int, float)
+                ):
+                    reason = f"invalid_fund_value:{name}"
+                    break
+                elif isinstance(value, (int, float)):
+                    try:
+                        _decimal(value, name)
+                    except ValueError:
+                        reason = f"invalid_fund_value:{name}"
+                        break
+        if reason is None and cik_field is not None \
+                and record[cik_field] is not None:
+            cik = record[cik_field]
+            if (
+                isinstance(cik, str)
+                and cik.lower() in _FUND_MISSING_MARKERS
             ):
-                raise ValueError("invalid funds value")
-            elif isinstance(value, float):
-                _decimal(value, name)
-        if "cik" in record and record["cik"] is not None:
-            cik = record["cik"]
-            # A re-serialised snapshot can carry an integral CIK
-            # as 2110.0; that is the same CIK, not a new one.
-            if isinstance(cik, float) and cik.is_integer():
-                cik = record["cik"] = int(cik)
-            if not (
-                (isinstance(cik, int) and 0 < cik <= 9_999_999_999)
-                or (isinstance(cik, str) and cik.isdigit())
+                record[cik_field] = None
+            else:
+                # A re-serialised snapshot can carry an integral
+                # CIK as 2110.0 or "0000002110"; both are the same
+                # CIK, normalised to the integer form.
+                if isinstance(cik, float) and cik.is_integer():
+                    cik = int(cik)
+                elif isinstance(cik, str) and cik.isdigit():
+                    cik = int(cik)
+                if not (
+                    isinstance(cik, int)
+                    and not isinstance(cik, bool)
+                    and 0 < cik <= 9_999_999_999
+                ):
+                    reason = "invalid_fund_cik"
+                else:
+                    record[cik_field] = cik
+        if reason is None and symbol_field is not None:
+            symbol = record[symbol_field]
+            if (
+                isinstance(symbol, str)
+                and symbol.lower() in _FUND_MISSING_MARKERS
             ):
-                raise ValueError("invalid fund cik")
-        symbol = record.get("symbol")
-        if symbol is not None and not LISTING_SYMBOL_RE.fullmatch(symbol):
-            raise ValueError("invalid fund symbol")
+                record[symbol_field] = None
+            elif symbol is not None and not (
+                isinstance(symbol, str)
+                and _FUND_SYMBOL_RE.fullmatch(symbol)
+            ):
+                reason = "invalid_fund_symbol"
+        if reason is not None:
+            if quarantine is not None:
+                quarantine.append((index, reason))
+            continue
         identity = tuple(record.get(f) for f in fields)
         # An exact duplicate row is the same evidence twice;
         # dedupe it instead of rejecting the whole file. Rows
@@ -811,7 +923,6 @@ def _funds(obj):
         seen.add(identity)
         rows.append(record)
     return rows
-
 
 def _macro(key, obj):
     if (("macro", key)) not in FEEDS or not isinstance(obj, dict):
@@ -967,7 +1078,22 @@ def parse_extra(kind, key, raw):
     if kind == "signals":
         return _signals(key, obj)
     if kind == "funds":
-        return _funds(obj)
+        # Bad records quarantined; callers that surface the
+        # reasons use parse_extra_quarantine().
+        return _funds(obj, quarantine=[])
     if kind == "macro":
         return _macro(key, obj)
     raise ValueError("unknown dataset")
+
+
+def parse_extra_quarantine(kind, key, raw):
+    """(rows, quarantine) -- quarantine is [(row_index, reason)].
+
+    Only funds quarantines per-record today; every other dataset
+    returns an empty quarantine and keeps its fail-closed
+    whole-payload validation.
+    """
+    if kind == "funds":
+        quarantine = []
+        return _funds(_json(raw), quarantine=quarantine), quarantine
+    return parse_extra(kind, key, raw), []

@@ -89,17 +89,17 @@ class IdentityBackfill(SeededDb):
         self.assertEqual(report["scanned_rows"], 3)
         self.assertEqual(report["changed_rows"], 2)  # ABC, DEF
         by_symbol = {u["symbol"]: u for u in report["unenrichable"]}
-        self.assertEqual(set(by_symbol), {"ABC", "DEF"})
-        self.assertEqual(by_symbol["ABC"]["missing_fields"], ["share_class"])
-        self.assertIn("share_class:", by_symbol["ABC"]["missing_reason"])
-        self.assertTrue(by_symbol["ABC"]["incomplete_for_valuation"])
+        # ABC: currency+MIC stated, share class explicitly unstated
+        # -> academic identity complete (not unenrichable), valuation
+        # incomplete. DEF: no listing -> unenrichable.
+        self.assertEqual(set(by_symbol), {"DEF"})
         self.assertEqual(
             set(by_symbol["DEF"]["missing_fields"]),
             {"currency", "exchange_mic", "share_class"},
         )
-        self.assertEqual(report["complete_partitions"], 1)  # GHI only
+        self.assertEqual(report["complete_partitions"], 2)  # ABC, GHI
         incomplete = {p["partition"] for p in report["incomplete_partitions"]}
-        self.assertEqual(incomplete, {"ABC-2025", "DEF-2025"})
+        self.assertEqual(incomplete, {"DEF-2025"})
 
         with ingest.connect(readonly=True) as db:
             rows = {
@@ -124,8 +124,9 @@ class IdentityBackfill(SeededDb):
         market.validate_price_row(abc)
         self.assertIsNone(rows["DEF"]["currency"])
         self.assertTrue(rows["DEF"]["currency_reason"])
+        self.assertTrue(abc["identity_complete"])
         self.assertEqual(verified,
-                         {"ABC-2025": 0, "DEF-2025": 0, "GHI-2025": 1})
+                         {"ABC-2025": 1, "DEF-2025": 0, "GHI-2025": 1})
 
         # Idempotent: second run changes nothing, adds no revisions,
         # report lists the same unenrichable rows.
@@ -144,7 +145,7 @@ class IdentityBackfill(SeededDb):
         report = backfill.completeness_report()
         self.assertTrue(report["dry_run"])
         self.assertEqual(report["changed_rows"], 2)
-        self.assertEqual(report["unenrichable_rows"], 2)
+        self.assertEqual(report["unenrichable_rows"], 1)
         with ingest.connect(readonly=True) as db:
             payload = db.execute(
                 "SELECT payload FROM observations WHERE symbol='ABC'"

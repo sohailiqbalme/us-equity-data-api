@@ -35,6 +35,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
+from us_equity_data_api.collectors import sec as _sec
 from us_equity_data_api.collectors.sec import DB
 
 
@@ -52,7 +53,9 @@ def _sha256(path):
 
 
 def backup(path, source=None):
-    source = Path(DB if source is None else source)
+    # _sec.DB, not the import-time DB name: load_env() may have
+    # re-resolved it from .env after this module was imported.
+    source = Path(_sec.DB if source is None else source)
     path = Path(path)
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -141,6 +144,7 @@ def restore(backup_path, destination, overwrite=False, expected_sha256=None):
 
 
 def main(argv=None):
+    _sec.load_env()  # .env on start; real env wins
     parser = argparse.ArgumentParser(
         description="Back up the SQLite store, or restore a backup."
     )

@@ -312,6 +312,7 @@ def _write_status(results, error=None):
 
 
 def main():
+    ingest.load_env()  # .env on start; real env wins
     with writer_lock():
         try:
             jobs = build_jobs()

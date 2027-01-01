@@ -178,6 +178,9 @@ def _put(*args, **provenance):
 
 
 def sync(start, end):
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     token = os.environ.get("MASSIVE_API_KEY")
     if not token or os.getenv("MASSIVE_AUTHORIZED") != "yes":
         raise SystemExit("Missing permitted Massive access")

@@ -26,7 +26,11 @@ from datetime import date
 from zipfile import ZipFile
 
 from us_equity_data_api.collectors.feeds import read_local_file
-from us_equity_data_api.collectors.sec import connect
+from us_equity_data_api.collectors.sec import (
+    connect,
+    merge_reject_reason_counts,
+    reject_reason_fields,
+)
 from us_equity_data_api.collectors.market import (
     append_price_revisions,
     archive,
@@ -35,6 +39,7 @@ from us_equity_data_api.collectors.market import (
     enrich_price_row,
     get,
     identity_completeness,
+    share_class_from_security_name,
     init as market_init,
     put,
 )
@@ -188,6 +193,20 @@ def _listing_map(db):
             for field in entry:
                 if record.get(field):
                     entry[field].add(str(record[field]))
+            if not record.get("share_class"):
+                # Stated Security Name evidence, read-time (stored
+                # listings shape and replay contract unchanged).
+                stated = share_class_from_security_name(
+                    record.get("name")
+                )
+                if stated["share_class"]:
+                    entry["share_class"].add(stated["share_class"])
+                    entry.setdefault("share_class_source", set()).add(
+                        stated["share_class_source"]
+                    )
+                    entry.setdefault("share_class_evidence", set()).add(
+                        stated["share_class_evidence"]
+                    )
     for symbol, entry in directory_by_symbol(db).items():
         offer = offers.setdefault(symbol, {
             "exchange_code": set(), "currency": set(),
@@ -235,11 +254,13 @@ def identity_backfill(db=None, dry_run=False, providers=None):
     """Enrich stored price rows in place; return completeness report.
 
     Idempotent: a second run changes nothing and appends no revisions.
-    Partitions containing unenrichable rows (currency/MIC/share class
-    not stated by any source) are recertified incomplete, so those
-    rows are excluded from complete partitions; every such row is
-    listed in the report with missing_reason and
-    incomplete_for_valuation=True.
+    Partitions containing unenrichable rows (academic identity
+    incomplete per market.identity_completeness: currency/MIC not
+    stated, or share class missing without a reason) are recertified
+    incomplete, so those rows are excluded from complete partitions;
+    every such row is listed in the report with missing_reason and
+    incomplete_for_valuation=True. An explained unstated share class
+    is valuation-incomplete but does not make a row unenrichable.
     """
     own = db is None
     if own:
@@ -276,12 +297,42 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                 ):
                     verified[row[:3]] = row[3:]
         rejects = {}
+        reject_reasons = {}
         if "rejects" in tables:
-            for provider, kind, partition, n in db.execute(
-                "SELECT provider,kind,partition,count(*) FROM rejects "
-                "GROUP BY provider,kind,partition"
+            columns = {
+                r[1] for r in db.execute("PRAGMA table_info(rejects)")
+            }
+            reason_expr = "reason" if "reason" in columns else "NULL"
+            for provider, kind, partition, reason, n in db.execute(
+                f"SELECT provider,kind,partition,{reason_expr},count(*) "
+                f"FROM rejects GROUP BY provider,kind,partition,{reason_expr}"
             ):
-                rejects[(provider, kind, partition)] = n
+                key = (provider, kind, partition)
+                rejects[key] = rejects.get(key, 0) + n
+                reject_reasons.setdefault(key, []).extend([reason] * n)
+
+        def reject_entry(key, rejected, unenrichable_rows):
+            fields = reject_reason_fields(
+                reject_reasons.get(key, []), rejected
+            )
+            return {
+                "rejected": rejected,
+                "rejected_rows": rejected,
+                **fields,
+                # Two layers: partition rejects vs identity
+                # enrichment; either failing is incomplete.
+                "completeness_layers": {
+                    "partition": {
+                        "complete": not rejected,
+                        "rejected": rejected,
+                        **fields,
+                    },
+                    "identity": {
+                        "complete": not unenrichable_rows,
+                        "unenrichable_rows": unenrichable_rows,
+                    },
+                },
+            }
 
         partitions = {}
         unenrichable = []
@@ -382,6 +433,11 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                             "partition": key[2],
                             "unenrichable_rows": state["unenrichable"],
                             "invalid_rows": state["invalid"],
+                            **reject_entry(
+                                key,
+                                rejects.get(key, 0),
+                                state["unenrichable"],
+                            ),
                             "reason": "invalid_stored_rows",
                         })
                         continue
@@ -391,6 +447,11 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                                 "provider": key[0], "kind": key[1],
                                 "partition": key[2],
                                 "unenrichable_rows": state["unenrichable"],
+                                **reject_entry(
+                                    key,
+                                    rejects.get(key, 0),
+                                    state["unenrichable"],
+                                ),
                                 "reason": "partition_unverified",
                             })
                         continue
@@ -406,7 +467,9 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                             "provider": key[0], "kind": key[1],
                             "partition": key[2],
                             "unenrichable_rows": state["unenrichable"],
-                            "rejected_rows": rejected,
+                            **reject_entry(
+                                key, rejected, state["unenrichable"]
+                            ),
                             "reason": (
                                 "unenrichable_identity_rows"
                                 if state["unenrichable"]
@@ -431,7 +494,9 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                         "provider": key[0], "kind": key[1],
                         "partition": key[2],
                         "unenrichable_rows": state["unenrichable"],
-                        "rejected_rows": rejected,
+                        **reject_entry(
+                            key, rejected, state["unenrichable"]
+                        ),
                         "reason": (
                             "unenrichable_identity_rows"
                             if state["unenrichable"] else "rejected_rows"
@@ -448,6 +513,13 @@ def identity_backfill(db=None, dry_run=False, providers=None):
             "partitions_scanned": len(partitions),
             "complete_partitions": complete_partitions,
             "incomplete_partitions": incomplete_partitions,
+            "rejected": sum(
+                item["rejected"] for item in incomplete_partitions
+            ),
+            **merge_reject_reason_counts(
+                item["reject_reason_counts"]
+                for item in incomplete_partitions
+            ),
             "scope": "Identity only where a source states it; missing "
                      "identity stays null with missing_reason and "
                      "incomplete_for_valuation. Currency/MIC are never "
@@ -465,6 +537,9 @@ def completeness_report(db=None, providers=None):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("years", type=int, nargs="*")
     p.add_argument("--zip")

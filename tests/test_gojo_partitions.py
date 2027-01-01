@@ -326,7 +326,11 @@ class RouteConsistencyTests(PartitionBase):
         self.assertTrue(entry["adjustment_basis_source"])
         self.assertFalse(entry["complete"])
         self.assertIn("prices", body["incomplete_sections"])
-        self.assertFalse(body["completeness"]["complete"])
+        # Bundle contract: complete = every section present with
+        # completeness stated; the incomplete prices section stays
+        # truthfully incomplete (data_complete false), never forced.
+        self.assertTrue(body["completeness"]["complete"])
+        self.assertFalse(body["data_complete"])
         self.assertTrue(body["completeness"]["incomplete_partitions"])
         self.assertFalse(body["valuation_eligible"])
         self.assertFalse(body["live_use_allowed"])

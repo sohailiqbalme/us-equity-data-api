@@ -18,7 +18,14 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-from us_equity_data_api.collectors.sec import NORMALIZER, connect, migrate_columns, retry_on_lock
+from us_equity_data_api.collectors.sec import (
+    NORMALIZER,
+    connect,
+    load_env,
+    migrate_columns,
+    reject_reason_fields,
+    retry_on_lock,
+)
 
 ROOT = "https://securities-js.github.io/market-data/"
 MASS = "https://api.massive.com"
@@ -231,9 +238,87 @@ def local_instrument_id(symbol, exchange_mic=None, share_class=None):
         symbol, exchange_mic or "UNKNOWN", share_class or "UNKNOWN"
     )
 
+# Share-class evidence audit (generic, no ticker rules):
+# - SEC directory (company_tickers_exchange): fields are exactly
+#   cik/name/ticker/exchange -- no share-class or securities-title field.
+# - Nasdaq Trader listings: no dedicated class column, but the stated
+#   Security Name carries it where a class exists, e.g.
+#   "Alphabet Inc. - Class A Common Stock", "Berkshire Hathaway Inc.
+#   Class B", "Meta Platforms, Inc. - Class A Common Stock". A plain
+#   "Common Stock" name states no class and none is inferred.
+# - SEC submissions: the standard document carries name/tickers/
+#   exchanges/SIC, no securities class title field; a class is taken
+#   from submissions only if a stored document explicitly carries a
+#   class-title field (see routes profile extraction), never guessed.
+# Extraction is read-time from the stored Security Name, so already
+# ingested listings snapshots populate without re-ingest and the stored
+# snapshot replay contract (parse(raw) == stored body) is unchanged.
+_SHARE_CLASS_RE = re.compile(
+    r"\bClass\s+([A-Z]{1,3}(?:-[0-9]{1,2})?|[0-9]{1,2})(?![A-Za-z])"
+    r"(?:\s+(?:Common|Ordinary|Capital)\s+(?:Stock|Shares))?",
+    re.IGNORECASE,
+)
+_SHARE_CLASS_SERIES_RE = re.compile(
+    r"\bSeries\s+([A-Z]{1,3}|[0-9]{1,2})(?![A-Za-z])\s+Preferred\b",
+    re.IGNORECASE,
+)
+
+
+def share_class_from_security_name(name):
+    """Stated share class from a listings Security Name, or honest null.
+
+    Returns {share_class, share_class_source, share_class_evidence,
+    share_class_reason}. Only an explicit "Class X" (or "Series X
+    Preferred") phrase in the stated name counts; the symbol spelling
+    and a plain "Common Stock" name state nothing. Several distinct
+    classes named in one security name are ambiguous and fail closed
+    (null with reason), never a silent pick.
+    """
+    result = {
+        "share_class": None,
+        "share_class_source": None,
+        "share_class_evidence": None,
+        "share_class_reason": (
+            "not_stated_by_source_not_inferred_from_symbol"
+        ),
+    }
+    if not isinstance(name, str) or not name.strip():
+        return result
+    matches = []
+    for pattern, kind in (
+        (_SHARE_CLASS_RE, "Class"),
+        (_SHARE_CLASS_SERIES_RE, "Series"),
+    ):
+        for match in pattern.finditer(name):
+            label = match.group(1).upper()
+            value = label if kind == "Class" else "Series" + label
+            matches.append((value, match.group(0).strip()))
+    distinct = {value for value, _ in matches}
+    if len(distinct) > 1:
+        result["share_class_reason"] = (
+            "multiple_share_classes_stated_in_security_name"
+        )
+        result["share_class_evidence"] = "; ".join(
+            evidence for _, evidence in matches
+        )
+        return result
+    if distinct:
+        value = next(iter(distinct))
+        result.update(
+            share_class=value,
+            share_class_source="listings_security_name",
+            share_class_evidence=matches[0][1],
+            share_class_reason=None,
+        )
+    return result
+
+
 
 def instrument_identity(symbol, exchange=None, currency=None,
-                        currency_basis=None, share_class=None):
+                        currency_basis=None, share_class=None,
+                        share_class_source=None,
+                        share_class_evidence=None,
+                        share_class_reason=None):
     """Currency/MIC/share-class/instrument-id fields for one price row.
 
     Currency is USD only when stated by the source, or when a known US
@@ -261,7 +346,11 @@ def instrument_identity(symbol, exchange=None, currency=None,
         share_class = share_class.strip()
         share_reason = None
     else:
-        share_reason = "not_stated_by_source_not_inferred_from_symbol"
+        share_class_source = None
+        share_class_evidence = share_class_evidence
+        share_reason = share_class_reason or (
+            "not_stated_by_source_not_inferred_from_symbol"
+        )
     return {
         "currency": cur,
         "currency_basis": cur_basis,
@@ -273,6 +362,11 @@ def instrument_identity(symbol, exchange=None, currency=None,
         ),
         "share_class": share_class,
         "share_class_reason": share_reason,
+        "share_class_source": (
+            (share_class_source or "stated_by_source_row")
+            if share_class else None
+        ),
+        "share_class_evidence": share_class_evidence,
         "instrument_id": local_instrument_id(symbol, mic, share_class),
         "instrument_id_basis": "local:symbol+exchange_mic+share_class; not FIGI/ISIN/CUSIP",
     }
@@ -297,12 +391,22 @@ def normalize_cik(value):
 
 
 def identity_completeness(row):
-    """Identity completeness of one price row; never invents values.
+    """Identity completeness; never invents values.
 
-    A row is identity-complete only when currency, exchange MIC and
-    share class are all stated (by the source or a listing join).
-    Anything missing stays null with its *_reason, the row is marked
-    incomplete_for_valuation, and missing_reason names every gap.
+    Exact rule (academic gate): ``identity_complete`` is true when
+    currency and exchange MIC are stated (currency may be the USD a
+    known US listing MIC implies, with its basis recorded) AND share
+    class is either stated or explicitly unstated with a
+    ``share_class_reason``. An explained unstated share class therefore
+    does not permanently block academic identity completeness: the
+    listing is uniquely resolved by symbol/CIK/MIC/currency in the
+    stored data, and the class gap stays visible in
+    ``identity_missing_fields``/``identity_missing_reason``.
+    ``incomplete_for_valuation`` stays honest and stricter: it is true
+    whenever any of currency, exchange MIC or share class is unstated,
+    so an unstated share class is always valuation-incomplete even
+    when academic identity is complete. A share class missing with no
+    reason at all is an unexplained gap and blocks both.
     """
     missing_fields = []
     reasons = {}
@@ -312,17 +416,25 @@ def identity_completeness(row):
             reasons[field] = row.get(field + "_reason") or (
                 field + "_not_stated_by_source"
             )
-    complete = not missing_fields
+    share_explained = (
+        row.get("share_class") is not None
+        or bool(row.get("share_class_reason"))
+    )
+    complete = (
+        row.get("currency") is not None
+        and row.get("exchange_mic") is not None
+        and share_explained
+    )
     return {
         "identity_complete": complete,
-        "incomplete_for_valuation": not complete,
+        "incomplete_for_valuation": bool(missing_fields),
         "identity_missing_fields": missing_fields,
+        "valuation_missing_fields": list(missing_fields),
         "identity_missing_reasons": reasons,
-        "identity_missing_reason": None if complete else ";".join(
+        "identity_missing_reason": None if not missing_fields else ";".join(
             f"{field}:{reasons[field]}" for field in missing_fields
         ),
     }
-
 
 def stale_threshold_days(env=None):
     """Configured stale threshold in calendar days (default 4)."""
@@ -578,7 +690,7 @@ def normalized_checksum(rows):
 
 
 def _price_rows_identity_incomplete(kind, rows):
-    """True when any price row lacks currency/MIC/share class."""
+    """True when any price row lacks academic identity (see identity_completeness)."""
     return kind == "prices" and any(
         not isinstance(row, dict)
         or not identity_completeness(row)["identity_complete"]
@@ -961,6 +1073,20 @@ def put(
             db.rollback()
             raise
     print(provider, kind, partition, len(rows), flush=True)
+    # Ingest status surface: quarantined rows stated with
+    # consistent reject reasons/counts; complete only when no
+    # row was rejected and the partition was not downgraded.
+    return {
+        "provider": provider,
+        "kind": kind,
+        "partition": partition,
+        "rows": len(rows),
+        "complete": bool(is_complete and not rejected),
+        "rejected": len(rejected),
+        **reject_reason_fields(
+            [reason for _day, reason in rejected]
+        ),
+    }
 
 
 def _decimal(x, field):
@@ -1046,15 +1172,20 @@ def bar(symbol, day, o, h, l, c, v, basis, provider=None, exchange=None,
 
 def action_identity(symbol, exchange=None, currency=None,
                     currency_basis=None, share_class=None, is_dividend=False,
-                    cik=None):
+                    cik=None, share_class_source=None,
+                    share_class_evidence=None, share_class_reason=None):
     """Identity fields for a corporate-action row.
 
     A dividend amount's currency is only what the source states; a US
     listing does not prove the dividend currency, so it is not stamped
     from the listing. Splits carry no currency fields at all.
     """
-    identity = instrument_identity(symbol, exchange, currency,
-                                   currency_basis, share_class)
+    identity = instrument_identity(
+        symbol, exchange, currency, currency_basis, share_class,
+        share_class_source=share_class_source,
+        share_class_evidence=share_class_evidence,
+        share_class_reason=share_class_reason,
+    )
     if not is_dividend:
         for field in ("currency", "currency_basis", "currency_reason"):
             identity.pop(field)
@@ -1118,9 +1249,22 @@ def enrich_price_row(row, listing=None, provider=None, exchange=None,
         conflict("share_class", stated_share, offered_share)
     effective_share = stated_share or offered_share
 
-    out.update(instrument_identity(out["symbol"], effective_exchange,
-                                   effective_currency, currency_basis,
-                                   effective_share))
+    share_source = (
+        (out.get("share_class_source") or "stated_by_source_row")
+        if stated_share
+        else listing.get("share_class_source")
+    )
+    share_evidence = (
+        out.get("share_class_evidence") if stated_share
+        else listing.get("share_class_evidence")
+    )
+    out.update(instrument_identity(
+        out["symbol"], effective_exchange, effective_currency,
+        currency_basis, effective_share,
+        share_class_source=share_source,
+        share_class_evidence=share_evidence,
+        share_class_reason=listing.get("share_class_reason"),
+    ))
     if conflicts:
         out["identity_conflicts"] = conflicts
     else:
@@ -1224,6 +1368,13 @@ def validate_price_row(row):
                       "identity_missing_fields", "identity_missing_reason"):
             if row.get(field) != expected[field]:
                 raise ValueError(f"{field} inconsistent with identity fields")
+        if "valuation_missing_fields" in row and (
+            row["valuation_missing_fields"]
+            != expected["valuation_missing_fields"]
+        ):
+            raise ValueError(
+                "valuation_missing_fields inconsistent with identity fields"
+            )
     return row
 
 
@@ -1637,7 +1788,20 @@ def get(url, key=None):
     # authenticated and unauthenticated sources alike. Callers pace
     # requests to each provider's rate limit before calling get().
     cmd += ["--retry", "3", "--retry-delay", "3", "--retry-max-time", "120"]
-    return subprocess.check_output(cmd + ["--", url], input=header)
+    result = subprocess.run(
+        cmd + ["--", url], input=header, capture_output=True
+    )
+    if result.returncode != 0:
+        from us_equity_data_api.collectors.sec import (
+            source_unavailable_from_curl,
+        )
+
+        raise source_unavailable_from_curl(
+            result.stderr,
+            (urlsplit(url).hostname or "").lower(),
+            result.returncode,
+        )
+    return result.stdout
 
 
 def archive(symbol, year=None, raw=None, store=put, listing=None):
@@ -1739,6 +1903,7 @@ def archive(symbol, year=None, raw=None, store=put, listing=None):
 
 
 def main():
+    load_env()  # .env on start; real env wins
     p = argparse.ArgumentParser()
     p.add_argument("symbols", nargs="*")
     p.add_argument("--year", type=int, action="append")

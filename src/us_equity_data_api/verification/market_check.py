@@ -145,6 +145,9 @@ def run(client):
 
 
 if __name__ == "__main__":
+    from us_equity_data_api.collectors.sec import load_env
+
+    load_env()  # .env on start; real env wins
     with httpx.Client(
         base_url=base_url_from_env(),
         headers={"Authorization": "Bearer " + api_key_from_env()},

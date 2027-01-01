@@ -900,6 +900,10 @@ def run(args, env=None):
 
 
 def main(argv=None, env=None):
+    if env is None:
+        from us_equity_data_api.collectors.sec import load_env
+
+        load_env()  # .env on start; explicit env used as given
     args = build_parser().parse_args(argv)
     try:
         return run(args, env=env)

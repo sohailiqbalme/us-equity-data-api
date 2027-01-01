@@ -49,7 +49,14 @@ from us_equity_data_api.api.provenance import (
 )
 from us_equity_data_api.api.provenance import verified_read as read
 from us_equity_data_api.collectors.reconcile import reconcile
-from us_equity_data_api.collectors.statement_facts import annual_cost_of_revenue_selections
+from us_equity_data_api.collectors.statement_facts import (
+    STATEMENT_CONCEPTS,
+    STATEMENT_SLOTS,
+    annual_cost_of_revenue_selections,
+    shares_outstanding as _shares_outstanding,
+    statement_concept_objects,
+    statement_slots,
+)
 from us_equity_data_api.collectors.universe import audit
 
 log = logging.getLogger(__name__)
@@ -253,7 +260,8 @@ def _provider_semantics(provider):
     return f"pinned single-provider read: only {provider} rows"
 
 
-def _reject_incomplete(complete, incomplete_partitions, include_incomplete):
+def _reject_incomplete(complete, incomplete_partitions, include_incomplete,
+                       missing_reason=None):
     """Incomplete-partition contract: reject unless explicitly opted in."""
     if complete or include_incomplete:
         return
@@ -265,6 +273,7 @@ def _reject_incomplete(complete, incomplete_partitions, include_incomplete):
                 "one or more partitions matching this query are "
                 "incomplete; rows are withheld by default"
             ),
+            "missing_reason": missing_reason,
             "incomplete_partitions": incomplete_partitions,
             "hint": (
                 "retry with include_incomplete=true to receive the "
@@ -325,6 +334,7 @@ def _envelope(
     missing_reason=None,
     source_last_available=None,
     provider=None,
+    completeness_layers=None,
 ):
     """Provenance/licence envelope fields shared by data responses."""
     sources = sources if sources is not None else (
@@ -339,7 +349,8 @@ def _envelope(
         ),
         "freshness": freshness or _unknown_freshness("not_recorded"),
         "completeness": completeness_fields(
-            complete, incomplete_partitions, completeness_reason
+            complete, incomplete_partitions, completeness_reason,
+            layers=completeness_layers,
         ),
         "content_sha256": content_sha256,
         "missing_reason": missing_reason,
@@ -397,13 +408,26 @@ def _observations(symbol, kind, start, end, provider, limit, offset):
         return rows, total, {
             "complete": bool(meta.get("complete", True)),
             "incomplete_partitions": meta.get("incomplete_partitions") or [],
+            "rejected": meta.get("rejected", 0),
+            "reject_reasons": meta.get("reject_reasons", []),
+            "reject_reason_counts": meta.get(
+                "reject_reason_counts", {}
+            ),
+            "missing_reason": meta.get("missing_reason"),
             "providers_included": meta.get("providers_included")
             or providers_included(provider),
         }
     if isinstance(result, list):
         return result[offset : offset + limit], len(result), {
-            "complete": True,
+            "complete": bool(result),
             "incomplete_partitions": [],
+            "rejected": 0,
+            "reject_reasons": [],
+            "reject_reason_counts": {},
+            "missing_reason": (
+                None if result
+                else "no_observations_for_provider_in_range"
+            ),
             "providers_included": providers_included(provider),
         }
     raise HTTPException(503, "EVIDENCE_MISMATCH")
@@ -452,6 +476,37 @@ def _valid_share_class(value):
     ):
         return value.strip()
     return None
+
+
+def _share_class_evidence(row, *, from_security_name=False):
+    """Stated share class for a directory/listings row, with source.
+
+    An explicit stored share_class field wins (source recorded as
+    stated_by_listing_or_directory). Otherwise, for listings rows
+    only, the stated Security Name is parsed at read time
+    (market.share_class_from_security_name): directory names are
+    issuer names and state no class, submissions state no class
+    title, and the symbol spelling is never used.
+    """
+    explicit = _valid_share_class(row.get("share_class"))
+    if explicit:
+        return {
+            "share_class": explicit,
+            "share_class_source": row.get("share_class_source")
+            or "stated_by_listing_or_directory",
+            "share_class_evidence": row.get("share_class_evidence"),
+            "share_class_reason": None,
+        }
+    if from_security_name:
+        return market.share_class_from_security_name(row.get("name"))
+    return {
+        "share_class": None,
+        "share_class_source": None,
+        "share_class_evidence": None,
+        "share_class_reason": (
+            "not_stated_by_source_not_inferred_from_symbol"
+        ),
+    }
 
 
 def _identity_index():
@@ -515,7 +570,7 @@ def _identity_index():
                 if isinstance(row.get("exchange"), str)
                 else None,
                 "currency": _valid_currency(row.get("currency")),
-                "share_class": _valid_share_class(row.get("share_class")),
+                **_share_class_evidence(row),
                 "source": directory_doc.get("source"),
                 "dataset": "directory:US",
             }
@@ -543,7 +598,7 @@ def _identity_index():
                     else None,
                     "exchange": exchange if isinstance(exchange, str) else None,
                     "currency": _valid_currency(row.get("currency")),
-                    "share_class": _valid_share_class(row.get("share_class")),
+                    **_share_class_evidence(row, from_security_name=True),
                     "etf": row.get("etf") if isinstance(row.get("etf"), bool) else None,
                     "source": doc.get("source"),
                     "dataset": f"listings:{key}",
@@ -595,6 +650,9 @@ def _raw_candidate(symbol, row):
         "exchange_mic": market.mic_for_exchange(exchange),
         "currency": row.get("currency"),
         "share_class": row.get("share_class"),
+        "share_class_source": row.get("share_class_source"),
+        "share_class_evidence": row.get("share_class_evidence"),
+        "share_class_reason": row.get("share_class_reason"),
         "etf": row.get("etf"),
         "sources": [row["source"]] if row.get("source") else [],
         "source_datasets": [row["dataset"]] if row.get("dataset") else [],
@@ -633,8 +691,15 @@ def _finalize_candidate(candidate):
     out["share_class_reason"] = (
         None
         if out.get("share_class")
-        else "not_stated_by_source_not_inferred_from_symbol"
+        else out.get("share_class_reason")
+        or "not_stated_by_source_not_inferred_from_symbol"
     )
+    out["share_class_source"] = (
+        (out.get("share_class_source")
+         or "stated_by_listing_or_directory")
+        if out.get("share_class") else None
+    )
+    out.setdefault("share_class_evidence", None)
     out["cik_reason"] = (
         None if out.get("cik") else "issuer_cik_not_stated_by_source"
     )
@@ -656,14 +721,19 @@ def _finalize_candidate(candidate):
         for field in ("cik", "currency", "exchange_mic", "share_class", "instrument_id")
         if out.get(field) is None
     ]
-    # identity_complete follows market.identity_completeness:
-    # currency + MIC + share class all stated. CIK/instrument gaps
-    # are listed in identity_missing_fields as well.
-    out["identity_complete"] = all(
-        out.get(field) is not None
-        for field in ("currency", "exchange_mic", "share_class")
+    # identity_complete follows market.identity_completeness (exact
+    # rule there): currency + MIC stated and share class stated or
+    # explicitly unstated with reason. incomplete_for_valuation is
+    # stricter: any unstated currency/MIC/share class. CIK/instrument
+    # gaps are listed in identity_missing_fields as well.
+    completeness = market.identity_completeness(out)
+    out["identity_complete"] = completeness["identity_complete"]
+    out["incomplete_for_valuation"] = (
+        completeness["incomplete_for_valuation"]
     )
-    out["incomplete_for_valuation"] = not out["identity_complete"]
+    out["valuation_missing_fields"] = completeness[
+        "valuation_missing_fields"
+    ]
     out["identity_missing_fields"] = missing_fields
     out["identity_missing_reason"] = (
         None
@@ -703,10 +773,19 @@ def _candidate_instruments(symbol, index=None):
                 "exchange_mic",
                 "currency",
                 "share_class",
+                "share_class_source",
+                "share_class_evidence",
                 "etf",
             ):
                 if target.get(field) is None and raw.get(field) is not None:
                     target[field] = raw[field]
+            if not target.get("share_class") and raw.get(
+                "share_class_reason"
+            ) not in (None, "not_stated_by_source_not_inferred_from_symbol"):
+                target["share_class_reason"] = raw["share_class_reason"]
+                target["share_class_evidence"] = raw.get(
+                    "share_class_evidence"
+                )
             for field in ("sources", "source_datasets"):
                 for value in raw[field]:
                     if value not in target[field]:
@@ -830,8 +909,13 @@ def _identity_fields(candidate, symbol=None):
         "currency": candidate.get("currency"),
         "share_class": candidate.get("share_class"),
         "share_class_reason": candidate.get("share_class_reason"),
+        "share_class_source": candidate.get("share_class_source"),
+        "share_class_evidence": candidate.get("share_class_evidence"),
         "identity_complete": candidate["identity_complete"],
         "incomplete_for_valuation": candidate["incomplete_for_valuation"],
+        "valuation_missing_fields": candidate.get(
+            "valuation_missing_fields", []
+        ),
         "identity_missing_fields": candidate["identity_missing_fields"],
         "identity_missing_reason": candidate["identity_missing_reason"],
     }
@@ -912,6 +996,15 @@ def _enrich_price_row(row, index=None, hint=None, candidate_cache=None):
             listing["currency"] = chosen["currency"]
         if chosen.get("share_class"):
             listing["share_class"] = chosen["share_class"]
+            listing["share_class_source"] = chosen.get("share_class_source")
+            listing["share_class_evidence"] = chosen.get(
+                "share_class_evidence"
+            )
+        elif chosen.get("share_class_reason"):
+            listing["share_class_reason"] = chosen["share_class_reason"]
+            listing["share_class_evidence"] = chosen.get(
+                "share_class_evidence"
+            )
         if chosen.get("cik"):
             listing["cik"] = chosen["cik"]
     prepared = dict(row)
@@ -1017,6 +1110,12 @@ def _enrich_price_row(row, index=None, hint=None, candidate_cache=None):
     )
     completeness = market.identity_completeness(out)
     out.update(completeness)
+    if enrich_error or ambiguous:
+        # An invalid stated identity field or an ambiguous symbol is
+        # not a resolved academic identity, even when currency/MIC
+        # happen to be stated.
+        out["identity_complete"] = False
+        out["incomplete_for_valuation"] = True
     missing_fields = list(completeness["identity_missing_fields"])
     for field in ("cik", "instrument_id"):
         if out.get(field) is None and field not in missing_fields:
@@ -1096,6 +1195,17 @@ def _enrich_action_row(row, index=None, hint=None, candidate_cache=None):
             share_class=_valid_share_class(row.get("share_class"))
             or (chosen or {}).get("share_class"),
             is_dividend=is_dividend,
+            share_class_source=(
+                "stated_by_source_row"
+                if _valid_share_class(row.get("share_class"))
+                else (chosen or {}).get("share_class_source")
+            ),
+            share_class_evidence=(
+                row.get("share_class_evidence")
+                if _valid_share_class(row.get("share_class"))
+                else (chosen or {}).get("share_class_evidence")
+            ),
+            share_class_reason=(chosen or {}).get("share_class_reason"),
         )
     except (ValueError, TypeError):
         identity = {}
@@ -1114,11 +1224,18 @@ def _enrich_action_row(row, index=None, hint=None, candidate_cache=None):
     )
     out["cik_missing_reason"] = out["cik_reason"]
     out.setdefault("share_class", (chosen or {}).get("share_class"))
+    if out.get("share_class"):
+        out["share_class_reason"] = None
+    elif not out.get("share_class_reason"):
+        out["share_class_reason"] = (
+            (chosen or {}).get("share_class_reason")
+            or "not_stated_by_source_not_inferred_from_symbol"
+        )
     out.setdefault(
-        "share_class_reason",
-        None
-        if out.get("share_class")
-        else "not_stated_by_source_not_inferred_from_symbol",
+        "share_class_source", (chosen or {}).get("share_class_source")
+    )
+    out.setdefault(
+        "share_class_evidence", (chosen or {}).get("share_class_evidence")
     )
     out["share_class_missing_reason"] = out.get("share_class_reason")
     out["instrument_id_missing_reason"] = (
@@ -1136,6 +1253,9 @@ def _enrich_action_row(row, index=None, hint=None, candidate_cache=None):
         }
     )
     out.update(completeness)
+    if ambiguous:
+        out["identity_complete"] = False
+        out["incomplete_for_valuation"] = True
     out["identity_candidate_count"] = len(candidates)
     if ambiguous:
         out["identity_candidates"] = candidates
@@ -1753,6 +1873,20 @@ def status(
                         f"{market_where} GROUP BY provider,kind"
                     )
                 }
+            # Quarantine evidence per partition/dataset, so status
+            # surfaces state reject reasons/counts consistently
+            # with the reads that serve the rest flagged.
+            reject_rows = []
+            if "rejects" in tables:
+                reject_where = (
+                    "" if _massive_authorized()
+                    else "WHERE provider != 'massive'"
+                )
+                reject_rows = db.execute(
+                    "SELECT provider,kind,partition,reason,count(*) "
+                    f"FROM rejects {reject_where} "
+                    "GROUP BY provider,kind,partition,reason"
+                ).fetchall()
     except HTTPException:
         raise
     except (FileNotFoundError, sqlite3.Error):
@@ -1760,12 +1894,33 @@ def status(
 
     entries = []
     summary = {"fresh": 0, "stale": 0, "failed": 0, "never": 0}
+    rejects_by_partition = {}
+    rejects_by_group = {}
+    for provider, kind, partition, reason, count in reject_rows:
+        rejects_by_partition.setdefault(
+            (provider, kind, partition), []
+        ).extend([reason] * count)
+        rejects_by_group.setdefault((provider, kind), []).extend(
+            [reason] * count
+        )
     try:
         for ds, identity, attempted, last_status, fetched, source, digest in rows:
             max_age = max_age_for(ds)
             age = _age_seconds(fetched, now)
             label = _freshness_status(age, max_age, last_status, fetched is not None)
             summary[label] += 1
+            source_unavailable_reason = (
+                last_status
+                if isinstance(last_status, str)
+                and last_status.startswith("source_unavailable")
+                else None
+            )
+            quarantined_reasons = rejects_by_partition.get(
+                ("sec", ds, identity), []
+            )
+            reject_fields = ingest.reject_reason_fields(
+                quarantined_reasons
+            )
             entries.append(
                 {
                     "dataset": ds,
@@ -1784,15 +1939,73 @@ def status(
                     "freshness": _freshness_block(
                         ds, fetched, last_status, now=now
                     ),
+                    "source_unavailable_reason": (
+                        source_unavailable_reason
+                    ),
+                    "rejected": len(quarantined_reasons),
+                    **reject_fields,
                     "completeness": completeness_fields(
-                        None,
-                        reason="snapshot integrity verified on read; "
-                        "source coverage completeness not asserted",
+                        False
+                        if (
+                            source_unavailable_reason
+                            or quarantined_reasons
+                            or not fetched
+                        )
+                        else None,
+                        [
+                            {
+                                "provider": "sec",
+                                "kind": ds,
+                                "partition": identity,
+                                "rejected": len(quarantined_reasons),
+                                **reject_fields,
+                                "reason": (
+                                    "quarantined_records_excluded"
+                                ),
+                            }
+                        ] if quarantined_reasons else [],
+                        reason=(
+                            source_unavailable_reason
+                            or (
+                                "quarantined records excluded; "
+                                "served rest is incomplete"
+                                if quarantined_reasons
+                                else "snapshot integrity verified "
+                                "on read; source coverage "
+                                "completeness not asserted"
+                            )
+                        ),
+                        layers={
+                            "snapshot_integrity": {
+                                "complete": bool(fetched),
+                            },
+                            "source_availability": {
+                                "complete": (
+                                    source_unavailable_reason
+                                    is None
+                                ),
+                                "missing_reason": (
+                                    source_unavailable_reason
+                                ),
+                            },
+                            "record_quarantine": {
+                                "complete": not quarantined_reasons,
+                                "rejected": len(
+                                    quarantined_reasons
+                                ),
+                                **reject_fields,
+                            },
+                        },
                     ),
                     "missing_reason": (
-                        None
-                        if fetched
-                        else "never_ingested_or_last_refresh_failed"
+                        source_unavailable_reason
+                        or (
+                            "quarantined_records_excluded"
+                            if quarantined_reasons
+                            else None
+                            if fetched
+                            else "never_ingested_or_last_refresh_failed"
+                        )
                     ),
                     "source_last_available": fetched,
                     **licence_fields(source),
@@ -1814,6 +2027,10 @@ def status(
         for (provider, kind), group in sorted(market_groups.items()):
             max_age = max_age_for(kind)
             age = _age_seconds(group["latest"], now)
+            group_reasons = rejects_by_group.get((provider, kind), [])
+            group_reject_fields = ingest.reject_reason_fields(
+                group_reasons
+            )
             market_entries.append(
                 {
                     "provider": provider,
@@ -1833,12 +2050,31 @@ def status(
                     ),
                     "retrieved_at": group["latest"],
                     "source_last_available": group["latest"],
-                    "missing_reason": None,
+                    "missing_reason": (
+                        "quarantined_invalid_rows_excluded"
+                        if group_reasons else None
+                    ),
+                    "rejected": len(group_reasons),
+                    **group_reject_fields,
                     "freshness": _freshness_block(kind, group["latest"], now=now),
                     "completeness": completeness_fields(
-                        None,
-                        reason="per-partition completeness is reported "
-                        "on market reads, not summarised here",
+                        False if group_reasons else None,
+                        reason=(
+                            "quarantined rows excluded from some "
+                            "partitions; per-partition detail on "
+                            "market reads"
+                            if group_reasons
+                            else "per-partition completeness is "
+                            "reported on market reads, not "
+                            "summarised here"
+                        ),
+                        layers={
+                            "partition": {
+                                "complete": not group_reasons,
+                                "rejected": len(group_reasons),
+                                **group_reject_fields,
+                            },
+                        },
                     ),
                     **licence_fields(None, provider),
                 }
@@ -2122,8 +2358,17 @@ def securities(
                 currency=chosen["currency"],
                 share_class=chosen["share_class"],
                 share_class_reason=chosen["share_class_reason"],
+                share_class_source=chosen.get("share_class_source"),
+                share_class_evidence=chosen.get("share_class_evidence"),
                 instrument_id=chosen["instrument_id"],
                 identity_complete=chosen["identity_complete"],
+                incomplete_for_valuation=chosen[
+                    "incomplete_for_valuation"
+                ],
+                valuation_missing_fields=chosen.get(
+                    "valuation_missing_fields", []
+                ),
+                identity_missing_fields=chosen["identity_missing_fields"],
                 identity_missing_reason=chosen["identity_missing_reason"],
             )
         else:
@@ -2132,8 +2377,14 @@ def securities(
                 currency=None,
                 share_class=None,
                 share_class_reason="not_stated_by_source_not_inferred_from_symbol",
+                share_class_source=None,
+                share_class_evidence=None,
                 instrument_id=None,
                 identity_complete=False,
+                incomplete_for_valuation=True,
+                valuation_missing_fields=[
+                    "currency", "exchange_mic", "share_class"
+                ],
                 identity_missing_reason=(
                     "ambiguous_symbol_multiple_instruments"
                     if ambiguous
@@ -2196,6 +2447,64 @@ def _cik_identity_fields(cik, index=None):
     return fields
 
 
+# Submissions documents state no securities class title in their
+# standard fields (name/tickers/exchanges/SIC/...). A class is taken
+# from submissions only when a stored document explicitly carries one
+# of these stated class-title fields; otherwise the listings Security
+# Name is the stated evidence and submissions contribute nothing.
+_SUBMISSIONS_CLASS_FIELDS = (
+    "security12bTitle",
+    "securitiesClassTitle",
+    "securityClassTitle",
+    "classTitle",
+    "shareClass",
+)
+
+
+def _submissions_share_class(data):
+    """Stated class title in a submissions doc, or explicit null."""
+    if isinstance(data, dict):
+        for field in _SUBMISSIONS_CLASS_FIELDS:
+            title = data.get(field)
+            if isinstance(title, str) and title.strip():
+                parsed = market.share_class_from_security_name(title)
+                if parsed["share_class"]:
+                    return {
+                        "share_class": parsed["share_class"],
+                        "share_class_source": (
+                            "submissions_" + field
+                        ),
+                        "share_class_evidence": title.strip(),
+                        "share_class_reason": None,
+                    }
+                return {
+                    "share_class": None,
+                    "share_class_source": None,
+                    "share_class_evidence": title.strip(),
+                    "share_class_reason": parsed["share_class_reason"],
+                }
+    return {
+        "share_class": None,
+        "share_class_source": None,
+        "share_class_evidence": None,
+        "share_class_reason": (
+            "submissions_states_no_securities_class_title"
+        ),
+    }
+
+
+def _sic_for_cik(cik_key):
+    """Stated SIC from the stored submissions snapshot, or None."""
+    try:
+        doc = _read("submissions", cik_key)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    data = doc.get("data")
+    return data.get("sic") if isinstance(data, dict) else None
+
+
 def _profile_doc(cik_key, identity):
     doc = _read("submissions", cik_key)
     data = doc.get("data")
@@ -2214,6 +2523,7 @@ def _profile_doc(cik_key, identity):
             "formerNames",
         )
     }
+    doc["data"].update(_submissions_share_class(data))
     doc.update(identity)
     doc["cik"] = cik_key
     return _enrich_doc(doc, "submissions", cik_key)
@@ -2575,11 +2885,17 @@ def dataset_rows(
                         "currency",
                         "share_class",
                         "share_class_reason",
+                        "share_class_source",
+                        "share_class_evidence",
                         "instrument_id",
                         "identity_complete",
+                        "incomplete_for_valuation",
+                        "valuation_missing_fields",
+                        "identity_missing_fields",
                         "identity_missing_reason",
                     ):
-                        row.setdefault(field, chosen[field])
+                        if row.get(field) is None:
+                            row[field] = chosen.get(field)
                 else:
                     row.update(
                         identity_complete=False,
@@ -2603,8 +2919,27 @@ def dataset_rows(
                 doc["source_last_available"] = max(dates)
     doc.update(total=len(rows), limit=limit, offset=offset, data=page)
     if not rows:
+        # An empty result is never complete, whatever the
+        # snapshot layer says; the reason is stated.
         doc["missing_reason"] = (
             "no_rows_matching_symbol" if symbol else "snapshot_has_no_rows"
+        )
+        doc["complete"] = False
+        prior = doc.get("completeness") or {}
+        doc["completeness"] = completeness_fields(
+            False,
+            prior.get("incomplete_partitions") or [],
+            doc["missing_reason"],
+            layers={
+                "snapshot_integrity": {
+                    "complete": True,
+                    "reason": "stored bytes replay to served body",
+                },
+                "result_coverage": {
+                    "complete": False,
+                    "missing_reason": doc["missing_reason"],
+                },
+            },
         )
     evidence = doc.setdefault("evidence", {})
     if isinstance(evidence, dict):
@@ -2623,61 +2958,56 @@ def dataset_rows(
     return _enrich_doc(doc, dataset, key)
 
 
-STATEMENT_CONCEPTS = {
-    "income": [
-        "Revenues",
-        "RevenueFromContractWithCustomerExcludingAssessedTax",
-        "SalesRevenueNet",
-        "CostOfRevenue",
-        "CostOfGoodsAndServicesSold",
-        "GrossProfit",
-        "OperatingIncomeLoss",
-        "NetIncomeLoss",
-        "EarningsPerShareDiluted",
-        "IncomeTaxExpenseBenefit",
-        "InterestExpense",
-        "ResearchAndDevelopmentExpense",
-    ],
-    "balance": [
-        "Assets",
-        "Liabilities",
-        "AssetsCurrent",
-        "LiabilitiesCurrent",
-        "StockholdersEquity",
-        "CashAndCashEquivalentsAtCarryingValue",
-        "LongTermDebt",
-        "InventoryNet",
-        "AccountsReceivableNetCurrent",
-        "RetainedEarningsAccumulatedDeficit",
-    ],
-    "cash": [
-        "NetCashProvidedByUsedInOperatingActivities",
-        "NetCashProvidedByUsedInFinancingActivities",
-        "NetCashProvidedByUsedInInvestingActivities",
-        "PaymentsToAcquirePropertyPlantAndEquipment",
-        "DepreciationDepletionAndAmortization",
-        "PaymentsOfDividends",
-        "PaymentsForRepurchaseOfCommonStock",
-    ],
-}
-
-
+# Statement slots/aliases live in collectors.statement_facts
+# (STATEMENT_SLOTS): canonical slots, scoped alias tiers, summed
+# components only where no total is reported, fail-closed ambiguity,
+# latest-fiscal-year gate, SIC financial and conditional N/A rules.
+# STATEMENT_CONCEPTS (primary concept per slot) is kept as a name for
+# legacy callers; it is not the alias list.
 def _statements_doc(cik_key, statement, identity):
-    concepts = STATEMENT_CONCEPTS
-    if statement not in concepts:
+    if statement not in STATEMENT_SLOTS:
         raise HTTPException(404, "UNKNOWN_STATEMENT")
     doc = _read("facts", cik_key)
     data = doc.get("data")
-    all_facts = data.get("facts") if isinstance(data, dict) else None
-    facts_map = all_facts.get("us-gaap", {}) if isinstance(all_facts, dict) else {}
-    if not isinstance(facts_map, dict):
-        facts_map = {}
+    if not isinstance(data, dict):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    sic = _sic_for_cik(cik_key)
+    slots = statement_slots(data, statement, sic=sic)
+    concept_objects = statement_concept_objects(data, statement)
+    filled = [name for name, slot in slots.items()
+              if slot["status"] == "filled"]
+    ambiguous = [name for name, slot in slots.items()
+                 if slot["status"] == "ambiguous"]
+    not_applicable = [name for name, slot in slots.items()
+                      if slot["status"] == "not_applicable"]
+    missing_slots = [name for name, slot in slots.items()
+                     if slot["status"] == "missing"
+                     and not slot.get("completeness_exempt")]
+    # Legacy missing list: primary concept name of every slot that is
+    # missing or ambiguous (not-applicable slots are explicit, not
+    # missing). Slot-level truth is in ``slots``.
+    missing = [
+        slots[name]["primary_concept"]
+        for name in missing_slots + ambiguous
+    ]
     doc.update(
-        data={k: facts_map[k] for k in concepts[statement] if k in facts_map},
-        missing=[k for k in concepts[statement] if k not in facts_map],
-        scope="Selected reported US GAAP concepts, all durations",
+        data=concept_objects,
+        slots=slots,
+        slots_filled=filled,
+        slots_missing=missing_slots,
+        slots_ambiguous=ambiguous,
+        slots_not_applicable=not_applicable,
+        missing=missing,
+        sic=sic,
+        shares_outstanding=_shares_outstanding(data),
+        scope=(
+            "Canonical statement slots filled by scoped standard-"
+            "taxonomy alias concepts (us-gaap/ifrs-full/dei and exact-"
+            "name extension concepts), latest fiscal year gate; raw "
+            "concepts verbatim, slot provenance in slots"
+        ),
     )
-    if statement == "income" and isinstance(data, dict):
+    if statement == "income":
         # Canonical cost-of-revenue decision per annual period:
         # reconciliation-based, fail-closed, with rejected candidates
         # and reasons preserved. Raw concepts above stay verbatim.
@@ -2686,21 +3016,33 @@ def _statements_doc(cik_key, statement, identity):
                 data, cik=cik_key
             )
         }
-    if not doc["data"]:
+    if not concept_objects:
         raise HTTPException(404, "NO_MATCHING_CONCEPTS")
-    if doc["missing"]:
-        doc["missing_reason"] = "concepts_not_reported:" + ",".join(doc["missing"])
+    if missing:
+        doc["missing_reason"] = "concepts_not_reported:" + ",".join(missing)
     doc.update(identity)
     doc["cik"] = cik_key
+    # Completeness contract: the statement report is complete when
+    # every slot is filled, explicitly not-applicable, or explicitly
+    # missing/ambiguous with a stated reason -- and at least one slot
+    # is filled. Slot gaps stay named in missing/slots; completeness
+    # here states the report's truthfulness, it does not force a
+    # bank's unclassified balance sheet or a no-dividend year into a
+    # fabricated fill. ``slots_complete`` is the stricter all-filled
+    # reading.
+    doc["slots_complete"] = bool(slots) and not missing_slots and not ambiguous
     return _enrich_doc(
         doc,
         "facts",
         cik_key,
-        complete=not doc["missing"],
+        complete=bool(filled),
         completeness_reason=(
             None
-            if not doc["missing"]
-            else "selected concepts not reported; see missing"
+            if doc["slots_complete"]
+            else "every slot filled, not-applicable, or explicitly "
+            "missing/ambiguous with reason; see slots"
+            if filled
+            else "no statement slot filled for latest fiscal year"
         ),
     )
 
@@ -2820,7 +3162,10 @@ def universe(
         incomplete_details = (
             incomplete if isinstance(incomplete, list) else []
         )
-    _reject_incomplete(complete, incomplete_details, include_incomplete)
+    _reject_incomplete(
+        complete, incomplete_details, include_incomplete,
+        missing_reason=summary.get("missing_reason"),
+    )
     index = _identity_index()
     page = []
     for row in rows[offset : offset + limit]:
@@ -2873,6 +3218,12 @@ def universe(
         "complete": complete,
         "incomplete_partitions": incomplete,
         "incomplete_partition_details": incomplete_details,
+        "rejected": summary.get("rejected", 0),
+        "reject_reasons": summary.get("reject_reasons", []),
+        "reject_reason_counts": summary.get(
+            "reject_reason_counts", {}
+        ),
+        "completeness_layers": summary.get("completeness_layers"),
         "rows": page,
         **_identity_summary(page, index),
         **_envelope(
@@ -2882,7 +3233,10 @@ def universe(
             complete=complete,
             incomplete_partitions=incomplete_details,
             completeness_reason=(
-                None if complete else "incomplete partitions; see summary"
+                None
+                if complete
+                else summary.get("missing_reason")
+                or "incomplete partitions; see summary"
             ),
             content_sha256=evidence.get("source_set_sha256")
             or fingerprint(page),
@@ -2890,12 +3244,16 @@ def universe(
                 "source set" if evidence.get("source_set_sha256") else "returned rows page"
             ),
             missing_reason=(
-                "missing_session_prices_reported_in_summary"
-                if isinstance(missing_prices, int) and missing_prices
-                else None
+                summary.get("missing_reason")
+                or (
+                    "missing_session_prices_reported_in_summary"
+                    if isinstance(missing_prices, int) and missing_prices
+                    else None
+                )
             ),
             source_last_available=session.isoformat(),
             provider=provider,
+            completeness_layers=summary.get("completeness_layers"),
         ),
         # Multiple inputs feed the audit, so sources is the list;
         # per-input evidence receipts need include_sources=true.
@@ -3009,6 +3367,9 @@ def _market_response(
         "offset": offset,
         "complete": meta["complete"],
         "incomplete_partitions": meta["incomplete_partitions"],
+        "rejected": meta.get("rejected", 0),
+        "reject_reasons": meta.get("reject_reasons", []),
+        "reject_reason_counts": meta.get("reject_reason_counts", {}),
         "last_observation": last,
         "as_of": end,
         "quarantined_dates": quarantined,
@@ -3032,6 +3393,23 @@ def _market_response(
             missing_reason=missing_reason,
             source_last_available=last,
             provider=provider,
+            completeness_layers={
+                "verification": {
+                    "complete": not any(
+                        isinstance(item, dict)
+                        and item.get("reason") == "partition_unverified"
+                        for item in meta["incomplete_partitions"]
+                    ),
+                },
+                "partition": {
+                    "complete": meta["complete"],
+                    "rejected": meta.get("rejected", 0),
+                    "reject_reasons": meta.get("reject_reasons", []),
+                    "reject_reason_counts": meta.get(
+                        "reject_reason_counts", {}
+                    ),
+                },
+            },
         ),
     }
 
@@ -3314,6 +3692,15 @@ def session_rows(
                                 "kind": kind,
                                 "partition": part,
                                 "rejected": entry.get("rejected", 0),
+                                "reject_reasons": entry.get(
+                                    "reject_reasons", []
+                                ),
+                                "reject_reason_counts": entry.get(
+                                    "reject_reason_counts", {}
+                                ),
+                                "completeness_layers": entry.get(
+                                    "completeness_layers"
+                                ),
                                 "reason": "partition_incomplete",
                             }
                         ]
@@ -3629,7 +4016,7 @@ def company_prices(
     symbol: str | None = Query(
         None,
         max_length=32,
-        description="Instrument selector when the CIK has several tickers",
+        description="Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates",
     ),
     instrument_id: str | None = Query(
         None,
@@ -3676,7 +4063,7 @@ def company_corporate_actions(
     symbol: str | None = Query(
         None,
         max_length=32,
-        description="Instrument selector when the CIK has several tickers",
+        description="Required when the CIK has several instruments (or use instrument_id=); omitting both is 409 AMBIGUOUS_INSTRUMENT with candidates",
     ),
     instrument_id: str | None = Query(
         None,
@@ -3788,7 +4175,22 @@ def companies_directory(
                     {c["currency"] for c in candidates if c.get("currency")}
                 ),
                 "identity_complete": identity_complete,
-                "incomplete_for_valuation": not identity_complete,
+                # Valuation completeness is stricter than academic
+                # identity: an explained unstated share class keeps
+                # this true (see market.identity_completeness).
+                "incomplete_for_valuation": (
+                    not candidates
+                    or any(
+                        c["incomplete_for_valuation"] for c in candidates
+                    )
+                ),
+                "valuation_missing_fields": sorted(
+                    {
+                        field
+                        for c in candidates
+                        for field in c.get("valuation_missing_fields", [])
+                    }
+                ),
                 "identity_missing_fields": missing_fields,
                 "missing_reason": (
                     None
@@ -3849,11 +4251,23 @@ def _bundle_section(
     content_sha256=None,
     missing_reason=None,
     source_last_available=None,
+    section_status=None,
 ):
+    # Section completeness is stated truthfully and never forced:
+    # a by-design incomplete section (sector never stored, Fed press
+    # feed is not a statistical series, a statement slot the issuer
+    # does not report) keeps complete=false with its reason. The
+    # bundle-level completeness contract is separate (see
+    # company_bundle): every section present with completeness
+    # stated. section_status is complete / incomplete / unavailable
+    # (snapshot not ingested) / not_applicable.
+    if section_status is None:
+        section_status = "complete" if complete else "incomplete"
     sources = sorted({s for s in (sources or []) if s})
     freshness = freshness or _unknown_freshness("not_recorded")
     return {
         "data": data,
+        "section_status": section_status,
         "completeness": completeness_fields(
             complete, incomplete_partitions, completeness_reason
         ),
@@ -3882,6 +4296,7 @@ def _missing_section(reason, data=None):
         complete=False,
         completeness_reason=reason,
         missing_reason=reason,
+        section_status="unavailable",
     )
 
 
@@ -3910,7 +4325,7 @@ def _try_read(kind, key):
         raise
 
 
-def _facts_summary(doc):
+def _facts_summary(doc, sic=None):
     data = doc.get("data") if isinstance(doc, dict) else None
     facts_map = data.get("facts") if isinstance(data, dict) else None
     if not isinstance(facts_map, dict):
@@ -3949,14 +4364,39 @@ def _facts_summary(doc):
             "units": sorted(units),
         }
         total_values += values
-    us_gaap = facts_map.get("us-gaap") or {}
     statements = {}
-    for name, concepts in STATEMENT_CONCEPTS.items():
-        present = [c for c in concepts if c in us_gaap]
+    for name in STATEMENT_SLOTS:
+        slots = (
+            statement_slots(data, name, sic=sic)
+            if isinstance(data, dict) else {}
+        )
+        filled = [k for k, v in slots.items() if v["status"] == "filled"]
+        missing = [k for k, v in slots.items()
+                   if v["status"] == "missing"
+                   and not v.get("completeness_exempt")]
+        ambiguous = [
+            k for k, v in slots.items() if v["status"] == "ambiguous"
+        ]
+        not_applicable = [
+            k for k, v in slots.items()
+            if v["status"] == "not_applicable"
+        ]
         statements[name] = {
-            "concepts_present": present,
-            "concepts_missing": [c for c in concepts if c not in us_gaap],
-            "complete": len(present) == len(concepts),
+            "concepts_present": sorted(
+                statement_concept_objects(data, name)
+            ) if isinstance(data, dict) else [],
+            "concepts_missing": [
+                slots[k]["primary_concept"]
+                for k in missing + ambiguous
+            ],
+            "slots": slots,
+            "slots_filled": filled,
+            "slots_missing": missing,
+            "slots_ambiguous": ambiguous,
+            "slots_not_applicable": not_applicable,
+            # Truthful slot completeness: filled or explicitly
+            # not-applicable counts; missing/ambiguous does not.
+            "complete": bool(slots) and not missing and not ambiguous,
         }
     return {
         "entity_name": data.get("entityName") if isinstance(data, dict) else None,
@@ -3964,6 +4404,10 @@ def _facts_summary(doc):
         "total_value_count": total_values,
         "latest_filed": latest_filed,
         "latest_period_end": latest_end,
+        "sic": sic,
+        "shares_outstanding": (
+            _shares_outstanding(data) if isinstance(data, dict) else None
+        ),
         "statements": statements,
     }
 
@@ -4112,6 +4556,15 @@ def _bundle_market_summary(tickers, kind, provider):
                             "kind": key[1],
                             "partition": key[2],
                             "rejected": entry.get("rejected", 0),
+                            "reject_reasons": entry.get(
+                                "reject_reasons", []
+                            ),
+                            "reject_reason_counts": entry.get(
+                                "reject_reason_counts", {}
+                            ),
+                            "completeness_layers": entry.get(
+                                "completeness_layers"
+                            ),
                             "reason": "partition_unverified",
                         }
                     )
@@ -4122,6 +4575,15 @@ def _bundle_market_summary(tickers, kind, provider):
                             "kind": key[1],
                             "partition": key[2],
                             "rejected": entry.get("rejected", 0),
+                            "reject_reasons": entry.get(
+                                "reject_reasons", []
+                            ),
+                            "reject_reason_counts": entry.get(
+                                "reject_reason_counts", {}
+                            ),
+                            "completeness_layers": entry.get(
+                                "completeness_layers"
+                            ),
                             "reason": "partition_incomplete",
                         }
                     )
@@ -4373,6 +4835,10 @@ def _macro_references():
             {
                 "source_name": "Federal Reserve",
                 "dataset": "news",
+                "applicability": "not_applicable",
+                "applicability_reason": (
+                    "fed_reference_is_press_feed_not_statistical_series"
+                ),
                 "identity": None,
                 "series_ids": None,
                 "units": None,
@@ -4414,6 +4880,177 @@ def _macro_references():
     )
 
 
+PEERS_CANDIDATE_LIMIT = 200
+
+
+def _norm_sic(value):
+    """Comparable SIC code or None; never invents a classification."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit() and len(text) <= 4:
+        return text.zfill(4)
+    return text
+
+
+def _same_sic_candidates(cik_key, sic, index):
+    """Same-SIC peer candidates from the stored universe only.
+
+    The SEC directory carries no SIC, so the only companies that can
+    be classified are those with a stored submissions snapshot.
+    Candidates are therefore scoped to the ingested universe (which
+    may be far smaller than the listed universe); the returned
+    universe block states that scope with counts instead of implying
+    full-market coverage. Exact SIC match only, sorted by CIK (a
+    deterministic order, not a ranking); no scoring or selection.
+    A stored snapshot that fails verified read is counted as
+    unreadable and skipped, never guessed at.
+    """
+    directory_ciks = set(index.get("by_cik") or {})
+    stored_identities = []
+    universe_missing_reason = None
+    try:
+        with closing(_connect(readonly=True)) as db:
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "snapshots" in tables:
+                stored_identities = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT identity FROM snapshots "
+                        "WHERE dataset='submissions' ORDER BY identity"
+                    )
+                ]
+            else:
+                universe_missing_reason = "snapshot_store_unavailable"
+    except (FileNotFoundError, sqlite3.Error):
+        universe_missing_reason = "snapshot_store_unavailable"
+    stored_ciks = {
+        cik
+        for cik in (_norm_cik(identity) for identity in stored_identities)
+        if cik
+    }
+    universe = {
+        "basis": "stored_submissions_snapshots_joined_to_directory",
+        "scope_note": (
+            "the directory carries no SIC; only companies with a "
+            "stored submissions snapshot can be classified, so "
+            "candidates cover the ingested universe only, not all "
+            "listed companies -- ingest submissions for more "
+            "companies to widen the candidate universe"
+        ),
+        "stored_submissions_count": len(stored_identities),
+        "scanned_count": 0,
+        "with_sic_count": 0,
+        "without_sic_count": 0,
+        "unreadable_count": 0,
+        "directory_company_count": len(directory_ciks),
+        "directory_companies_without_stored_submissions_count": len(
+            directory_ciks - stored_ciks
+        ),
+        "missing_reason": universe_missing_reason,
+    }
+    target = _norm_sic(sic)
+    if target is None:
+        return [], universe, (
+            "industry_code_not_stored_for_company_cannot_match_peers"
+        )
+    candidates = []
+    seen = set()
+    for identity in stored_identities:
+        cik = _norm_cik(identity)
+        if cik is None or cik == cik_key or cik in seen:
+            continue
+        seen.add(cik)
+        universe["scanned_count"] += 1
+        try:
+            doc = _try_read("submissions", identity)
+        except HTTPException:
+            universe["unreadable_count"] += 1
+            continue
+        data = doc.get("data") if isinstance(doc, dict) else None
+        if not isinstance(data, dict):
+            universe["unreadable_count"] += 1
+            continue
+        candidate_sic = _norm_sic(data.get("sic"))
+        if candidate_sic is None:
+            universe["without_sic_count"] += 1
+            continue
+        universe["with_sic_count"] += 1
+        if candidate_sic != target:
+            continue
+        directory_rows = index["by_cik"].get(cik, [])
+        candidates.append(
+            {
+                "cik": cik,
+                "name": (
+                    data.get("name")
+                    if isinstance(data.get("name"), str)
+                    else None
+                ),
+                "tickers": sorted(
+                    {
+                        t.strip().upper()
+                        for t in data.get("tickers") or []
+                        if isinstance(t, str) and t.strip()
+                    }
+                ),
+                "exchanges": sorted(
+                    {
+                        e
+                        for e in data.get("exchanges") or []
+                        if isinstance(e, str) and e
+                    }
+                ),
+                "industry_code": data.get("sic"),
+                "industry_description": (
+                    data.get("sicDescription")
+                    if isinstance(data.get("sicDescription"), str)
+                    else None
+                ),
+                "classification_system": "SEC SIC",
+                "classification_source": doc.get("source"),
+                "classification_retrieved_at": doc.get("retrieved_at"),
+                "classification_stored_at": doc.get("stored_at"),
+                "in_directory": bool(directory_rows),
+                "directory_tickers": sorted(
+                    {row["ticker"] for row in directory_rows}
+                ),
+                "directory_names": sorted(
+                    {
+                        row["name"]
+                        for row in directory_rows
+                        if row.get("name")
+                    }
+                ),
+                "directory_exchanges": sorted(
+                    {
+                        row["exchange"]
+                        for row in directory_rows
+                        if row.get("exchange")
+                    }
+                ),
+            }
+        )
+    candidates.sort(key=lambda c: c["cik"])
+    if universe["unreadable_count"]:
+        universe["missing_reason"] = (
+            "some_stored_submissions_unreadable_universe_incomplete"
+        )
+    missing_reason = (
+        None
+        if candidates
+        else "no_same_sic_company_in_stored_submissions_universe"
+    )
+    return candidates, universe, missing_reason
+
+
 @app.get("/v1/companies/{cik}/bundle")
 def company_bundle(
     cik: str = CIK_PARAM,
@@ -4427,8 +5064,9 @@ def company_bundle(
 
     Sections: profile, listings/instruments, facts/statements
     summary, filings, prices summary, corporate actions,
-    sector/industry (peers identity inputs only, no ranking or
-    scoring) and macro references (Treasury/BLS/Fed). Every
+    sector/industry (peers identity inputs plus same-SIC candidates
+    from the stored submissions universe, no ranking or scoring)
+    and macro references (Treasury/BLS/Fed). Every
     section carries completeness, freshness, provenance and
     missing_reason; a missing section is flagged, never invented.
     404 only when nothing at all is stored for the CIK. Academic
@@ -4473,6 +5111,7 @@ def company_bundle(
                 "entityType",
             )
         }
+        profile_data.update(_submissions_share_class(data))
         missing_fields = [
             field
             for field in ("name", "tickers")
@@ -4548,7 +5187,13 @@ def company_bundle(
     )
 
     if facts_doc is not None:
-        summary = _facts_summary(facts_doc)
+        bundle_sic = (
+            submissions_doc["data"].get("sic")
+            if submissions_doc is not None
+            and isinstance(submissions_doc.get("data"), dict)
+            else None
+        )
+        summary = _facts_summary(facts_doc, sic=bundle_sic)
         statements_complete = all(
             s["complete"] for s in summary["statements"].values()
         )
@@ -4561,8 +5206,10 @@ def company_bundle(
             reason=(
                 None
                 if statements_complete
-                else "selected statement concepts not all reported; "
-                "see statements.concepts_missing"
+                else "statement slots missing or ambiguous for "
+                "latest fiscal year; see statements slots "
+                "(not-applicable slots are explicit and do not "
+                "block statement completeness)"
             ),
             missing=(
                 None
@@ -4663,6 +5310,22 @@ def company_bundle(
     else:
         industry_reason = "sic_not_stated_in_stored_submissions"
     sector_reason = "sector_not_stated_in_stored_snapshot_not_derived_from_sic"
+    peer_candidates, peer_universe, peer_missing_reason = (
+        _same_sic_candidates(cik_key, sic, index)
+    )
+    peer_sources = sorted(
+        {
+            source
+            for source in [
+                classification_source,
+                *(
+                    c["classification_source"]
+                    for c in peer_candidates[:PEERS_CANDIDATE_LIMIT]
+                ),
+            ]
+            if source
+        }
+    )
     sections["sector_industry"] = _bundle_section(
         {
             "sector": None,
@@ -4678,7 +5341,25 @@ def company_bundle(
                 "classification_system": "SEC SIC" if industry else None,
                 "classification_source": classification_source,
                 "classification_version": None,
-                "note": "peers identity inputs only; no ranking or scoring",
+                "note": (
+                    "peers identity inputs only; same-SIC candidates "
+                    "from the stored submissions universe, sorted by "
+                    "CIK; no ranking or scoring"
+                ),
+                "candidate_universe": peer_universe,
+                "same_industry_candidates": peer_candidates[
+                    :PEERS_CANDIDATE_LIMIT
+                ],
+                "same_industry_candidate_count": len(peer_candidates),
+                "same_industry_candidates_returned": min(
+                    len(peer_candidates), PEERS_CANDIDATE_LIMIT
+                ),
+                "same_industry_candidates_truncated": (
+                    len(peer_candidates) > PEERS_CANDIDATE_LIMIT
+                ),
+                "same_industry_candidates_missing_reason": (
+                    peer_missing_reason
+                ),
             },
         },
         complete=False,
@@ -4687,7 +5368,7 @@ def company_bundle(
             if industry
             else industry_reason
         ),
-        sources=[classification_source] if classification_source else [],
+        sources=peer_sources,
         retrieved_at=(
             (submissions_doc or {}).get("retrieved_at")
             or (submissions_doc or {}).get("stored_at")
@@ -4701,11 +5382,43 @@ def company_bundle(
 
     sections["macro"] = _macro_references()
 
+    # Bundle completeness contract: the bundle is complete when
+    # every one of the eight sections is present with its
+    # completeness stated (complete true, or false with a reason).
+    # By-design incomplete sections (sector, macro Fed reference,
+    # unreported statement slots, a snapshot not yet ingested) keep
+    # complete=false truthfully in their section and in
+    # incomplete_sections; they are never forced complete to make
+    # the bundle pass. ``data_complete`` is the stricter reading:
+    # every section's data complete.
+    expected_sections = [
+        "profile", "listings", "facts", "filings", "prices",
+        "corporate_actions", "sector_industry", "macro",
+    ]
+    sections_present = [
+        name for name in expected_sections if name in sections
+    ]
+    completeness_stated = all(
+        isinstance(sections[name]["completeness"].get("complete"), bool)
+        and (
+            sections[name]["completeness"]["complete"]
+            or sections[name]["completeness"].get("reason")
+            or sections[name].get("missing_reason")
+        )
+        for name in sections_present
+    )
+    bundle_complete = (
+        sections_present == expected_sections and completeness_stated
+    )
     incomplete_sections = sorted(
         name
         for name, section in sections.items()
         if not section["completeness"]["complete"]
     )
+    section_statuses = {
+        name: sections[name].get("section_status")
+        for name in sections_present
+    }
     incomplete_partitions = [
         partition
         for section in sections.values()
@@ -4736,6 +5449,10 @@ def company_bundle(
         "instrument_candidates": candidates,
         "provider": provider,
         "sections": sections,
+        "sections_present": sections_present,
+        "section_statuses": section_statuses,
+        "completeness_stated": completeness_stated,
+        "data_complete": not incomplete_sections,
         "incomplete_sections": incomplete_sections,
         **_envelope(
             sources=all_sources,
@@ -4743,12 +5460,16 @@ def company_bundle(
             freshness=_unknown_freshness(
                 "per-section freshness included"
             ),
-            complete=not incomplete_sections,
+            complete=bundle_complete,
             incomplete_partitions=incomplete_partitions,
             completeness_reason=(
-                None
-                if not incomplete_sections
-                else "incomplete sections: " + ",".join(incomplete_sections)
+                "every section present with completeness stated; "
+                "incomplete sections are stated truthfully, not "
+                "forced complete: " + ",".join(incomplete_sections)
+                if bundle_complete and incomplete_sections
+                else None
+                if bundle_complete
+                else "sections missing or completeness not stated"
             ),
             content_sha256=fingerprint(sections),
             hash_scope="bundle sections",

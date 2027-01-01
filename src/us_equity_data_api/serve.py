@@ -307,9 +307,11 @@ def main(argv=None, env=None):
         # .env; real environment variables override file values. An
         # explicitly passed env (tests) is used exactly as given.
         try:
-            from us_equity_data_api.config import load_dotenv
+            # sec.load_env wraps config.load_dotenv and also
+            # re-resolves the DB path if sec was already imported.
+            from us_equity_data_api.collectors.sec import load_env
 
-            load_dotenv()
+            load_env()
         except ImportError:
             pass
     args = build_parser().parse_args(argv)

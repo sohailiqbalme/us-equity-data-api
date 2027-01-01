@@ -2,6 +2,56 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 1.2.0 — 2027-01-01
+
+GOJO fix loop round 2, against the readable manifest categories
+(identity 300, statements latest FY, filings/evidence 120, prices
+330 latest completed session, partitions two-layer, peers 90,
+bundle 240+3, contract). Academic gate unchanged.
+
+- Statements: canonical slot registry with tiered generic aliases
+  (us-gaap/ifrs-full/dei + exact extension names), summed aliases
+  only where no total reported (labelled derived with components),
+  conflicting aliases fail closed as ambiguous, latest-FY gate,
+  cost AMBIGUOUS/NOT_REPORTED never fills, current assets/liabilities
+  explicit N/A for SIC 6000-6999 financials, dividends/repurchase/
+  long-term debt conditional N/A, dei shares outstanding served.
+  Every slot carries concept/taxonomy/scope/fill provenance.
+- Identity: share class extracted only where stated (listing
+  Security Name "Class X"/"Series X Preferred", explicit class-title
+  fields), source + evidence recorded, never from symbol.
+  identity_complete now true when currency/MIC stated and share
+  class stated or explicitly unstated with reason;
+  incomplete_for_valuation stays true while any identity field is
+  unstated. Rule change: explained-unstated class no longer blocks
+  academic identity completeness or partition completeness.
+- Bundle: complete = all 8 sections present with completeness
+  stated; data_complete is the stricter all-sections reading;
+  by-design incomplete sections stay false with truthful reasons.
+- Peers: same-SIC candidates from stored submissions universe
+  (unranked, capped with counts, universe scope stated); widening
+  needs submissions ingested for more CIKs.
+- CI workflow tests skip with reason when the workflow file is
+  absent (owner manual-add), assert content when present.
+
+- Funds: individually bad records quarantined with reason codes,
+  rest served flagged incomplete (`reject_reasons` /
+  `reject_reason_counts`, counts sum to `rejected`); schema-level
+  invalidity and all-quarantined still fail closed with reasons.
+- Every collector/entry module loads `.env` on start via the config
+  loader (real environment wins), including re-resolving `DATA_DB`;
+  collector-first imports no longer crash on a circular import.
+- Empty/no-row universe session is incomplete with
+  `missing_reason="empty_session_no_price_rows"` (or
+  `empty_universe_no_listings`), never `complete=true`.
+- Source HTTP errors (e.g. notices 403) are
+  `source_unavailable_http_<code>`: stated job status, non-zero
+  exit, status surface states the reason; never empty success.
+- Reject reasons/counts on ingest, partition, universe, receipt,
+  archive-report and status surfaces; two-layer completeness
+  (verification vs partition, partitions vs session coverage,
+  snapshot integrity vs quarantine) stated separately.
+
 ## 1.1.0 — 2027-01-01
 
 GOJO fix loop: evidence-validation and incomplete-partition audits,
