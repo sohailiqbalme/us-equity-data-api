@@ -10,8 +10,8 @@ Academic purposes, not production. `live_use_allowed=false`,
   `GET /v1/companies/{cik}/prices?provider=dolt`
 - Corporate actions: `GET /v1/companies/{cik}/corporate-actions?provider=dolt`
 - Scheduler health: `GET /v1/scheduler/health`
-- Identity backfill: `python backfill.py --identity --dry-run`
-- Coverage report: `python universe.py DAY PROVIDER --coverage`
+- Identity backfill: `python -m us_equity_data_api.collectors.archive --identity --dry-run`
+- Coverage report: `python -m us_equity_data_api.collectors.universe DAY PROVIDER --coverage`
 
 All `/v1/` routes require `Authorization: Bearer <DATA_API_KEY>`
 (32+ characters). Missing data is `null` plus a reason, never zero.

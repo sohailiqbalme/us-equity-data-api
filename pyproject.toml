@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "us-equity-data-api"
+dynamic = ["version"]
+description = "Academic-scope US equity data collection and provenance-first API"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.141.1",
+    "uvicorn==0.52.1",
+    "httpx==0.28.1",
+    "lxml==6.2.1",
+]
+
+[project.scripts]
+us-equity-data-api = "us_equity_data_api.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "us_equity_data_api.version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

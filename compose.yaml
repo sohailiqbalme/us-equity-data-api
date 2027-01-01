@@ -39,18 +39,18 @@ services:
     tmpfs: ["/tmp:size=64m,mode=1777"]
     healthcheck:
       # Scheme-aware probe (http here; https if TLS env is configured).
-      test: ["CMD", "python", "serve.py", "--healthcheck"]
+      test: ["CMD", "python", "-m", "us_equity_data_api", "serve", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
   # Background collector daemon. Disabled by default: enable with
   #   docker compose --profile scheduler up -d
   # It shares the store volume with the API; acquisition and delivery
-  # stay separate processes. See ARCHITECTURE.md.
+  # stay separate processes. See docs/ARCHITECTURE.md.
   scheduler:
     build: .
     profiles: ["scheduler"]
-    command: ["python", "scheduler.py"]
+    command: ["python", "-m", "us_equity_data_api.scheduler"]
     environment:
       DATA_USER_AGENT: ${DATA_USER_AGENT:?set real SEC contact}
       SYMBOLS: ${SYMBOLS:-AAPL}

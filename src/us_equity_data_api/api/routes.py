@@ -1,0 +1,4712 @@
+"""Read-only HTTP API over the locally ingested snapshots.
+
+Startup (lifespan) is the only place schema DDL runs. Every read
+endpoint, including /healthz, uses a read-only connection and never
+creates the database file or tables. A missing database or missing
+tables answer a clean 503, not a 500.
+"""
+
+import asyncio
+import hashlib
+import inspect
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+from collections import Counter, defaultdict, deque
+from contextlib import asynccontextmanager, closing
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path as FsPath
+from typing import Literal
+from urllib.parse import quote, urlparse
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
+
+from us_equity_data_api.collectors import sec as ingest
+from us_equity_data_api import scheduler
+from us_equity_data_api.version import __version__
+from us_equity_data_api.collectors import market
+from us_equity_data_api.api import provenance
+from us_equity_data_api.collectors.market import ATTR
+from us_equity_data_api.api.provenance import (
+    NO_LIVE_USE_BOUNDARY,
+    USAGE_SCOPE_DEFAULT,
+    USAGE_SCOPES_ALLOWED,
+    all_observations,
+    completeness_fields,
+    display_rights_for,
+    fingerprint,
+    licence_fields,
+    providers_included,
+    receipt,
+    sec_facts,
+    surface_price_fields,
+)
+from us_equity_data_api.api.provenance import verified_read as read
+from us_equity_data_api.collectors.reconcile import reconcile
+from us_equity_data_api.collectors.statement_facts import annual_cost_of_revenue_selections
+from us_equity_data_api.collectors.universe import audit
+
+log = logging.getLogger(__name__)
+
+MAX_OFFSET = 100000
+MARKET_MAX_DAYS = 14600
+COMBINE_MAX_DAYS = 3660
+DATASETS = {
+    "directory",
+    "submissions",
+    "submissions-archive",
+    "facts",
+    "treasury",
+    "listings",
+    "notices",
+    "macro",
+    "news",
+    "funds",
+    "insiders",
+    "holdings",
+    "exposure",
+    "prices",
+    "actions",
+    "signals",
+    "finra",
+}
+
+
+def _ensure_schema():
+    """Create schema once at startup; never per request."""
+    ensure = getattr(ingest, "ensure_schema", None)
+    if callable(ensure):
+        result = ensure()
+        if hasattr(result, "close"):
+            result.close()
+    else:  # older core: connect() runs the ingest DDL
+        with closing(ingest.connect()):
+            pass
+    ensure_market = getattr(market, "ensure_schema", None)
+    if callable(ensure_market):
+        result = ensure_market()
+        if hasattr(result, "close"):
+            result.close()
+    elif callable(getattr(market, "init", None)):
+        with closing(ingest.connect()) as db:
+            market.init(db)
+            db.commit()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    try:
+        _ensure_schema()
+    except Exception:  # noqa: BLE001 - healthz/reads report 503 instead
+        log.exception("schema setup failed; serving 503 until fixed")
+    yield
+
+
+API_DESCRIPTION = (
+    "Read-only US equity reference, filings and market data with "
+    "per-response provenance (source_url/sources, retrieved_at, "
+    "freshness, completeness, content hash).\n\n"
+    "Provider pinning: market reads require an explicit provider "
+    "parameter; there is no silent default. provider=combined is an "
+    "explicit opt-in merge of the providers listed in "
+    "providers_included, with each row keeping its own provider; "
+    "rows are never silently merged or deduplicated across "
+    "providers. Incomplete partitions are rejected by default with "
+    "409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to "
+    "receive the rows flagged complete=false instead.\n\n"
+    "CIK-first contract: /v1/companies/{cik}/... mirrors the symbol "
+    "routes (facts, submissions, profile, prices, corporate-actions, "
+    "filings, bundle); /v1/companies is the paginated directory. "
+    "Symbol routes include the resolved CIK and instrument_id. An "
+    "ambiguous symbol/share class is 409 AMBIGUOUS_SYMBOL with a "
+    "candidates list, never a silent pick. Price rows are "
+    "identity-joined from directory/listings (currency, "
+    "exchange_mic, instrument_id, share_class, cik); unenrichable "
+    "rows carry identity_complete=false with "
+    "identity_missing_reason and are never relabelled.\n\n"
+    "Licence scope: academic purposes, not production. "
+    "usage_scope=academic by default (allowed: academic, research, "
+    "internal); live_use_allowed=false and "
+    "valuation_eligible=false in every response. No production "
+    "use is claimed or granted. " + NO_LIVE_USE_BOUNDARY
+)
+
+app = FastAPI(
+    title="US Equity Data API",
+    version=__version__,
+    description=API_DESCRIPTION,
+    lifespan=lifespan,
+)
+
+
+# --------------------------------------------------------------------------
+# Connections and rights helpers
+# --------------------------------------------------------------------------
+
+
+def _connect(readonly=True):
+    """Read-only connection for reads; no DDL, no file creation."""
+    if not readonly:
+        return ingest.connect()
+    params = inspect.signature(ingest.connect).parameters
+    if "readonly" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return ingest.connect(readonly=True)
+    # Older core without readonly support: open the file read-only
+    # ourselves rather than letting connect() run DDL / create it.
+    path = getattr(ingest, "DB", None)
+    if path is None or not FsPath(path).exists():
+        raise FileNotFoundError("database does not exist")
+    uri = "file:" + quote(str(path)) + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=10)
+
+
+def _is_massive_source(source):
+    if not isinstance(source, str) or not source:
+        return False
+    host = urlparse(source).hostname
+    if host is None:
+        host = urlparse("//" + source).hostname
+    return (host or "").lower() == "api.massive.com"
+
+
+def _massive_authorized():
+    return os.getenv("MASSIVE_DISPLAY_AUTHORIZED") == "yes"
+
+
+def _check_source_rights(source):
+    if _is_massive_source(source) and not _massive_authorized():
+        raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
+
+
+def _require_tables(names=()):
+    """Missing DB/tables is a clean 503, never a 404/500 from core."""
+    try:
+        with closing(_connect(readonly=True)) as db:
+            if names:
+                found = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if not set(names) <= found:
+                    raise HTTPException(503, "DATABASE_UNAVAILABLE")
+    except HTTPException:
+        raise
+    except (FileNotFoundError, sqlite3.Error):
+        raise HTTPException(503, "DATABASE_UNAVAILABLE")
+
+
+def _read(kind, key):
+    _require_tables(("snapshots", "archive"))
+    doc = read(kind, key)
+    if not isinstance(doc, dict):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    # Core verified_read is rights-checked; this is defence in depth so
+    # the gate also holds if a snapshot source slips past core.
+    _check_source_rights(doc.get("source"))
+    return doc
+
+
+def _attribution(rows):
+    providers = sorted(
+        {r["provider"] for r in rows if isinstance(r, dict) and isinstance(r.get("provider"), str)}
+    )
+    attributions = list(providers)
+    if "archive" in providers:
+        attributions.append(ATTR)
+    return providers, attributions
+
+
+ProviderParam = Literal["archive", "massive", "apple", "dolt", "combined"]
+PROVIDER_DESCRIPTION = (
+    "Required, pinned explicitly: no provider is chosen silently. "
+    "combined is an explicit opt-in merge of providers_included "
+    "(archive, dolt, apple, plus massive only when display "
+    "authorization is asserted); each row keeps its own provider "
+    "and rows are not deduplicated across providers."
+)
+INCLUDE_INCOMPLETE_DESCRIPTION = (
+    "Incomplete partitions are rejected by default (409 "
+    "INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, "
+    "flagged complete=false with incomplete_partitions listed."
+)
+
+
+def _provider_semantics(provider):
+    if provider == "combined":
+        return (
+            "explicit combined read: rows from every provider in "
+            "providers_included, each row labelled with its own "
+            "provider; no cross-provider deduplication or selection"
+        )
+    return f"pinned single-provider read: only {provider} rows"
+
+
+def _reject_incomplete(complete, incomplete_partitions, include_incomplete):
+    """Incomplete-partition contract: reject unless explicitly opted in."""
+    if complete or include_incomplete:
+        return
+    raise HTTPException(
+        409,
+        {
+            "code": "INCOMPLETE_PARTITIONS",
+            "message": (
+                "one or more partitions matching this query are "
+                "incomplete; rows are withheld by default"
+            ),
+            "incomplete_partitions": incomplete_partitions,
+            "hint": (
+                "retry with include_incomplete=true to receive the "
+                "rows flagged complete=false"
+            ),
+        },
+    )
+
+
+def _unknown_freshness(reason):
+    return {
+        "status": "unknown",
+        "age_seconds": None,
+        "stale": None,
+        "max_age_seconds": None,
+        "last_success": None,
+        "reason": reason,
+    }
+
+
+def _enrich_doc(doc, kind, key=None, complete=None, completeness_reason=None):
+    """Add the provenance/licence envelope to a snapshot document."""
+    if not isinstance(doc, dict):
+        return doc
+    source = doc.get("source")
+    doc.setdefault("source_url", source)
+    doc.setdefault("sources", [source] if source else [])
+    doc.setdefault("content_sha256", doc.get("source_sha256"))
+    doc.setdefault("missing_reason", None)
+    doc.setdefault("source_last_available", doc.get("stored_at"))
+    if "freshness" not in doc:
+        doc["freshness"] = _freshness_block(
+            kind,
+            doc.get("stored_at"),
+            _job_status(kind, key) if key is not None else None,
+        )
+    doc["stale"] = doc["freshness"].get("stale")
+    if complete is not None or "completeness" not in doc:
+        doc["completeness"] = completeness_fields(
+            complete, reason=completeness_reason
+        )
+    for field, value in licence_fields(source).items():
+        doc.setdefault(field, value)
+    return doc
+
+
+def _envelope(
+    *,
+    source_url=None,
+    sources=None,
+    retrieved_at=None,
+    freshness=None,
+    complete=None,
+    incomplete_partitions=None,
+    completeness_reason=None,
+    content_sha256=None,
+    hash_scope=None,
+    missing_reason=None,
+    source_last_available=None,
+    provider=None,
+):
+    """Provenance/licence envelope fields shared by data responses."""
+    sources = sources if sources is not None else (
+        [source_url] if source_url else []
+    )
+    envelope = {
+        "source_url": source_url,
+        "sources": sources,
+        "retrieved_at": retrieved_at,
+        "retrieved_at_missing_reason": (
+            None if retrieved_at else "retrieval_time_not_recorded"
+        ),
+        "freshness": freshness or _unknown_freshness("not_recorded"),
+        "completeness": completeness_fields(
+            complete, incomplete_partitions, completeness_reason
+        ),
+        "content_sha256": content_sha256,
+        "missing_reason": missing_reason,
+        "source_last_available": source_last_available,
+        "source_last_available_missing_reason": (
+            None if source_last_available else "not_recorded_by_source"
+        ),
+        **licence_fields(source_url, provider),
+    }
+    if hash_scope:
+        envelope["content_hash_scope"] = hash_scope
+    envelope["stale"] = envelope["freshness"].get("stale")
+    return envelope
+
+
+def _row_sources(rows):
+    return sorted(
+        {
+            r.get("source_url") or r.get("source")
+            for r in rows
+            if isinstance(r, dict) and (r.get("source_url") or r.get("source"))
+        }
+    )
+
+
+def _max_stamp(rows, field="retrieved_at"):
+    stamps = [
+        r[field]
+        for r in rows
+        if isinstance(r, dict) and isinstance(r.get(field), str) and r[field]
+    ]
+    return max(stamps) if stamps else None
+
+
+def _observations(symbol, kind, start, end, provider, limit, offset):
+    """Call core all_observations, normalising old/new return shapes.
+
+    New core: all_observations(..., provider, limit, offset) ->
+    (rows, total, {"complete": bool, "incomplete_partitions": [...]}),
+    paginated in SQL. Older core returns the full list; slice here.
+    """
+    func = all_observations
+    params = inspect.signature(func).parameters
+    if "limit" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        result = func(symbol, kind, start, end, provider, limit=limit, offset=offset)
+    else:
+        result = func(symbol, kind, start, end, provider)
+    if isinstance(result, tuple) and len(result) == 3:
+        rows, total, meta = result
+        if not isinstance(rows, list) or not isinstance(total, int):
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        meta = meta if isinstance(meta, dict) else {}
+        return rows, total, {
+            "complete": bool(meta.get("complete", True)),
+            "incomplete_partitions": meta.get("incomplete_partitions") or [],
+            "providers_included": meta.get("providers_included")
+            or providers_included(provider),
+        }
+    if isinstance(result, list):
+        return result[offset : offset + limit], len(result), {
+            "complete": True,
+            "incomplete_partitions": [],
+            "providers_included": providers_included(provider),
+        }
+    raise HTTPException(503, "EVIDENCE_MISMATCH")
+
+
+# --------------------------------------------------------------------------
+# Identity: directory + listings join (CIK-first contract)
+#
+# The SEC directory (ticker -> CIK, exchange name) and the Nasdaq
+# Trader listings (symbol -> exchange code) are the only identity
+# sources read here. Values are joined, never guessed: an unknown
+# exchange stays a null MIC with a reason, share class is populated
+# only where a stored listing/directory row states it, and a symbol
+# mapping to more than one instrument (multiple CIKs, exchanges or
+# share classes in the stored data) is ambiguous -- 409 with the
+# candidate list, never a silent pick.
+# --------------------------------------------------------------------------
+
+_identity_cache = {}
+
+
+def _norm_cik(value):
+    """10-digit CIK string or None; never raises on stored data."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if not text.isdigit() or int(text) <= 0 or len(text) > 10:
+        return None
+    return text.zfill(10)
+
+
+def _valid_currency(value):
+    return (
+        value
+        if isinstance(value, str) and re.fullmatch(r"[A-Z]{3}", value)
+        else None
+    )
+
+
+def _valid_share_class(value):
+    if (
+        isinstance(value, str)
+        and value.strip()
+        and len(value.strip()) <= 16
+        and not any(c.isspace() or ord(c) < 0x20 for c in value.strip())
+    ):
+        return value.strip()
+    return None
+
+
+def _identity_index():
+    """Directory+listings index with provenance; missing inputs flagged.
+
+    A snapshot that was never ingested (404) or a database without
+    snapshot tables is recorded in ``missing`` so price reads can
+    still serve rows flagged identity-incomplete instead of failing.
+    Evidence mismatches and display-rights refusals propagate.
+    """
+    docs = {}
+    missing = {}
+    for kind, key in (
+        ("directory", "US"),
+        ("listings", "nasdaq"),
+        ("listings", "other"),
+    ):
+        try:
+            doc = _read(kind, key)
+        except HTTPException as exc:
+            if exc.status_code == 404 or (
+                exc.status_code == 503
+                and exc.detail == "DATABASE_UNAVAILABLE"
+            ):
+                missing[f"{kind}:{key}"] = (
+                    "not_ingested"
+                    if exc.status_code == 404
+                    else "database_unavailable"
+                )
+                continue
+            raise
+        if not isinstance(doc.get("data"), list):
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        docs[(kind, key)] = doc
+    cache_key = tuple(
+        sorted(
+            [(f"{k}:{i}", d.get("source_sha256")) for (k, i), d in docs.items()]
+            + [(name, None) for name in missing]
+        )
+    )
+    cached = _identity_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    by_ticker = defaultdict(list)
+    by_cik = defaultdict(list)
+    listings_by_symbol = defaultdict(list)
+    directory_doc = docs.get(("directory", "US"))
+    if directory_doc:
+        for row in directory_doc["data"]:
+            if not isinstance(row, dict):
+                continue
+            ticker = row.get("ticker")
+            cik = _norm_cik(row.get("cik"))
+            if not isinstance(ticker, str) or not ticker.strip() or not cik:
+                continue
+            entry = {
+                "ticker": ticker.strip().upper(),
+                "cik": cik,
+                "name": row.get("name") if isinstance(row.get("name"), str) else None,
+                "exchange": row.get("exchange")
+                if isinstance(row.get("exchange"), str)
+                else None,
+                "currency": _valid_currency(row.get("currency")),
+                "share_class": _valid_share_class(row.get("share_class")),
+                "source": directory_doc.get("source"),
+                "dataset": "directory:US",
+            }
+            by_ticker[entry["ticker"]].append(entry)
+            by_cik[cik].append(entry)
+    for key in ("nasdaq", "other"):
+        doc = docs.get(("listings", key))
+        if not doc:
+            continue
+        for row in doc["data"]:
+            if not isinstance(row, dict):
+                continue
+            symbol = row.get("symbol") or row.get("ticker")
+            if not isinstance(symbol, str) or not symbol.strip():
+                continue
+            exchange = (
+                row.get("exchange_code") or row.get("exchange") or row.get("venue")
+            )
+            listings_by_symbol[symbol.strip().upper()].append(
+                {
+                    "ticker": symbol.strip().upper(),
+                    "cik": _norm_cik(row.get("cik")),
+                    "name": row.get("name")
+                    if isinstance(row.get("name"), str)
+                    else None,
+                    "exchange": exchange if isinstance(exchange, str) else None,
+                    "currency": _valid_currency(row.get("currency")),
+                    "share_class": _valid_share_class(row.get("share_class")),
+                    "etf": row.get("etf") if isinstance(row.get("etf"), bool) else None,
+                    "source": doc.get("source"),
+                    "dataset": f"listings:{key}",
+                }
+            )
+    sources = sorted({d["source"] for d in docs.values() if d.get("source")})
+    stamps = [
+        d.get("retrieved_at") or d.get("stored_at")
+        for d in docs.values()
+        if d.get("retrieved_at") or d.get("stored_at")
+    ]
+    digests = {
+        f"{kind}:{key}": doc.get("source_sha256")
+        for (kind, key), doc in sorted(docs.items())
+    }
+    index = {
+        "by_ticker": dict(by_ticker),
+        "by_cik": dict(by_cik),
+        "listings_by_symbol": dict(listings_by_symbol),
+        "missing": missing,
+        "provenance": {
+            "sources": sources,
+            "source_url": sources[0] if len(sources) == 1 else None,
+            "retrieved_at": max(stamps) if stamps else None,
+            "content_sha256": fingerprint(digests) if digests else None,
+            "digests": digests,
+            "missing": missing,
+            "missing_reason": (
+                None
+                if not missing
+                else "identity_inputs_not_ingested:"
+                + ",".join(sorted(missing))
+            ),
+        },
+    }
+    _identity_cache.clear()
+    _identity_cache[cache_key] = index
+    return index
+
+
+def _raw_candidate(symbol, row):
+    exchange = row.get("exchange")
+    return {
+        "symbol": symbol,
+        "ticker": symbol,
+        "cik": row.get("cik"),
+        "name": row.get("name"),
+        "exchange": exchange,
+        "exchange_mic": market.mic_for_exchange(exchange),
+        "currency": row.get("currency"),
+        "share_class": row.get("share_class"),
+        "etf": row.get("etf"),
+        "sources": [row["source"]] if row.get("source") else [],
+        "source_datasets": [row["dataset"]] if row.get("dataset") else [],
+    }
+
+
+def _candidates_compatible(a, b):
+    for field in ("cik", "exchange_mic", "currency", "share_class", "etf"):
+        if a.get(field) is not None and b.get(field) is not None:
+            if a[field] != b[field]:
+                return False
+    return True
+
+
+def _finalize_candidate(candidate):
+    out = dict(candidate)
+    mic = out.get("exchange_mic")
+    currency = out.get("currency")
+    currency_basis = out.get("currency_basis") or (
+        "stated_by_listing_or_directory" if currency else None
+    )
+    if currency is None and mic in market.US_MICS:
+        # Same rule as market.instrument_identity: a known US listing
+        # exchange implies USD; anything else stays null.
+        currency, currency_basis = "USD", "us_listing_exchange"
+    out["currency"] = currency
+    out["currency_basis"] = currency_basis
+    out["currency_reason"] = (
+        None if currency else "not_reported_by_source"
+    )
+    out["exchange_mic_reason"] = (
+        None
+        if mic
+        else "exchange_not_stated_or_unrecognized_in_directory_or_listings"
+    )
+    out["share_class_reason"] = (
+        None
+        if out.get("share_class")
+        else "not_stated_by_source_not_inferred_from_symbol"
+    )
+    out["cik_reason"] = (
+        None if out.get("cik") else "issuer_cik_not_stated_by_source"
+    )
+    out["instrument_id"] = (
+        market.local_instrument_id(
+            out["symbol"], mic, out.get("share_class")
+        )
+        if mic
+        else None
+    )
+    out["instrument_id_basis"] = (
+        "local:symbol+exchange_mic+share_class; not FIGI/ISIN/CUSIP"
+    )
+    out["instrument_id_missing_reason"] = (
+        None if out["instrument_id"] else "exchange_mic_unknown"
+    )
+    missing_fields = [
+        field
+        for field in ("cik", "currency", "exchange_mic", "share_class", "instrument_id")
+        if out.get(field) is None
+    ]
+    # identity_complete follows market.identity_completeness:
+    # currency + MIC + share class all stated. CIK/instrument gaps
+    # are listed in identity_missing_fields as well.
+    out["identity_complete"] = all(
+        out.get(field) is not None
+        for field in ("currency", "exchange_mic", "share_class")
+    )
+    out["incomplete_for_valuation"] = not out["identity_complete"]
+    out["identity_missing_fields"] = missing_fields
+    out["identity_missing_reason"] = (
+        None
+        if not missing_fields
+        else "identity_incomplete:" + ",".join(missing_fields)
+    )
+    out["missing_reason"] = out["identity_missing_reason"]
+    return out
+
+
+def _candidate_instruments(symbol, index=None):
+    """Distinct instruments stored data supports for one symbol.
+
+    Directory and listing rows are merged only when exactly one
+    existing candidate is compatible; a row compatible with several
+    candidates (e.g. one listing, two CIKs) stays its own candidate
+    rather than being silently attached to one of them.
+    """
+    symbol = symbol.strip().upper()
+    index = index or _identity_index()
+    raws = [
+        _raw_candidate(symbol, row)
+        for row in index["by_ticker"].get(symbol, [])
+    ] + [
+        _raw_candidate(symbol, row)
+        for row in index["listings_by_symbol"].get(symbol, [])
+    ]
+    candidates = []
+    for raw in raws:
+        compatible = [c for c in candidates if _candidates_compatible(c, raw)]
+        if len(compatible) == 1:
+            target = compatible[0]
+            for field in (
+                "cik",
+                "name",
+                "exchange",
+                "exchange_mic",
+                "currency",
+                "share_class",
+                "etf",
+            ):
+                if target.get(field) is None and raw.get(field) is not None:
+                    target[field] = raw[field]
+            for field in ("sources", "source_datasets"):
+                for value in raw[field]:
+                    if value not in target[field]:
+                        target[field].append(value)
+        elif not any(
+            all(c.get(f) == raw.get(f) for f in ("cik", "exchange_mic", "currency", "share_class", "etf"))
+            for c in candidates
+        ):
+            candidates.append(raw)
+    # A sole directory CIK for the symbol applies to all of its
+    # listings; with several CIKs nothing is attributed.
+    ciks = {c["cik"] for c in candidates if c.get("cik")}
+    if len(ciks) == 1:
+        sole = next(iter(ciks))
+        for candidate in candidates:
+            candidate["cik"] = candidate.get("cik") or sole
+    finalized = [_finalize_candidate(c) for c in candidates]
+    finalized.sort(
+        key=lambda c: (
+            c.get("cik") or "",
+            c.get("exchange_mic") or "",
+            c.get("share_class") or "",
+            c.get("currency") or "",
+        )
+    )
+    return finalized
+
+
+def _cik_candidates(cik, index=None):
+    """All instruments for a CIK, across its directory tickers."""
+    index = index or _identity_index()
+    tickers = sorted({row["ticker"] for row in index["by_cik"].get(cik, [])})
+    candidates = []
+    for ticker in tickers:
+        for candidate in _candidate_instruments(ticker, index):
+            if candidate.get("cik") in (None, cik):
+                candidate = dict(candidate)
+                candidate["cik"] = cik
+                candidates.append(_finalize_candidate(candidate))
+    return tickers, candidates
+
+
+def _ambiguous_error(symbol, candidates):
+    return HTTPException(
+        409,
+        {
+            "code": "AMBIGUOUS_SYMBOL",
+            "message": (
+                "symbol maps to more than one instrument in the "
+                "stored directory/listings data; no candidate was "
+                "picked silently"
+            ),
+            "symbol": symbol.strip().upper(),
+            "candidates": candidates,
+            "hint": (
+                "use the CIK-first route /v1/companies/{cik}/... "
+                "with a symbol or instrument_id selector"
+            ),
+        },
+    )
+
+
+def _resolve_symbol(symbol, index=None):
+    """Single instrument for a symbol or honest 404/409.
+
+    404 UNKNOWN_SYMBOL when the directory has no such ticker;
+    409 AMBIGUOUS_SYMBOL with candidates when stored data supports
+    more than one instrument (multiple CIKs, exchanges or share
+    classes). A missing directory snapshot is the same 404
+    NOT_INGESTED the snapshot read has always raised.
+    """
+    index = index or _identity_index()
+    if "directory:US" in index["missing"]:
+        raise HTTPException(
+            404,
+            {"code": "NOT_INGESTED", "dataset": "directory", "identity": "US"},
+        )
+    candidates = _candidate_instruments(symbol, index)
+    directory_candidates = [c for c in candidates if c.get("cik")]
+    if not directory_candidates:
+        raise HTTPException(
+            404,
+            {
+                "code": "UNKNOWN_SYMBOL",
+                "symbol": symbol.strip().upper(),
+                "candidates": candidates,
+                "missing_reason": "symbol_not_in_directory",
+            },
+        )
+    if len(candidates) != 1:
+        raise _ambiguous_error(symbol, candidates)
+    return candidates[0]
+
+
+def resolve(symbol):
+    """Ticker -> CIK, kept for existing callers."""
+    return _resolve_symbol(symbol)["cik"]
+
+
+def _identity_fields(candidate, symbol=None):
+    """Top-level resolved-identity fields for symbol/CIK responses."""
+    if candidate is None:
+        return {
+            "symbol": symbol.strip().upper() if symbol else None,
+            "cik": None,
+            "cik_missing_reason": "issuer_cik_not_stated_by_source",
+            "instrument_id": None,
+            "instrument_id_missing_reason": "instrument_not_resolved",
+            "identity_complete": False,
+            "identity_missing_reason": "instrument_not_resolved",
+        }
+    return {
+        "symbol": candidate["symbol"],
+        "cik": candidate.get("cik"),
+        "cik_missing_reason": candidate.get("cik_reason"),
+        "instrument_id": candidate.get("instrument_id"),
+        "instrument_id_missing_reason": candidate.get(
+            "instrument_id_missing_reason"
+        ),
+        "exchange_mic": candidate.get("exchange_mic"),
+        "currency": candidate.get("currency"),
+        "share_class": candidate.get("share_class"),
+        "share_class_reason": candidate.get("share_class_reason"),
+        "identity_complete": candidate["identity_complete"],
+        "incomplete_for_valuation": candidate["incomplete_for_valuation"],
+        "identity_missing_fields": candidate["identity_missing_fields"],
+        "identity_missing_reason": candidate["identity_missing_reason"],
+    }
+
+
+def _choose_candidate(row, candidates, hint=None):
+    """Candidate a stored row belongs to, or (None, ambiguous)."""
+    if hint is not None:
+        candidates = [hint]
+    stated = {
+        "cik": _norm_cik(row.get("cik")),
+        "exchange_mic": row.get("exchange_mic")
+        if isinstance(row.get("exchange_mic"), str)
+        else None,
+        "currency": _valid_currency(row.get("currency")),
+        "share_class": _valid_share_class(row.get("share_class")),
+    }
+    compatible = [
+        c
+        for c in candidates
+        if all(
+            stated[field] is None
+            or c.get(field) is None
+            or c[field] == stated[field]
+            for field in stated
+        )
+    ]
+    if len(candidates) == 1:
+        # Even when stated row values disagree with the listing,
+        # the sole candidate supplies the CIK/source and
+        # enrich_price_row records the conflict; stated values win.
+        return candidates[0], False
+    disambiguating = any(
+        stated[field] for field in ("cik", "exchange_mic", "share_class")
+    )
+    if disambiguating and len(compatible) == 1:
+        return compatible[0], False
+    return None, len(candidates) > 1
+
+
+def _enrich_price_row(row, index=None, hint=None, candidate_cache=None):
+    """Listing-join one served price row via market.enrich_price_row.
+
+    Stated row values win and are never relabelled; the join only
+    fills gaps the directory/listings support. Rows that cannot be
+    fully enriched keep explicit nulls with reasons and
+    identity_complete=false.
+    """
+    if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+        out = surface_price_fields(row) if isinstance(row, dict) else row
+        if isinstance(out, dict):
+            out.update(
+                cik=None,
+                cik_missing_reason="symbol_not_stated_by_source",
+                share_class=None,
+                share_class_reason="not_stated_by_source_not_inferred_from_symbol",
+                identity_complete=False,
+                incomplete_for_valuation=True,
+                identity_missing_reason="symbol_not_stated_by_source",
+            )
+        return out
+    index = index or _identity_index()
+    symbol = row["symbol"].strip().upper()
+    if candidate_cache is not None and symbol in candidate_cache:
+        candidates = candidate_cache[symbol]
+    else:
+        candidates = _candidate_instruments(symbol, index)
+        if candidate_cache is not None:
+            candidate_cache[symbol] = candidates
+    chosen, ambiguous = _choose_candidate(row, candidates, hint)
+    listing = {}
+    if chosen is not None:
+        if chosen.get("exchange_mic"):
+            listing["exchange_code"] = chosen["exchange_mic"]
+        elif chosen.get("exchange"):
+            listing["exchange"] = chosen["exchange"]
+        if chosen.get("currency"):
+            listing["currency"] = chosen["currency"]
+        if chosen.get("share_class"):
+            listing["share_class"] = chosen["share_class"]
+        if chosen.get("cik"):
+            listing["cik"] = chosen["cik"]
+    prepared = dict(row)
+    # Preserve a stated legacy basis verbatim: enrich_price_row
+    # would otherwise re-derive it from provider metadata and
+    # reject a stated basis that differs from the provider stamp.
+    if prepared.get("adjustment_basis") not in market.ADJUSTMENT_BASES:
+        try:
+            prepared["adjustment_basis"] = market.normalize_adjustment_basis(
+                prepared.get("basis")
+            )
+            prepared.setdefault(
+                "adjustment_basis_source", "stated by source row metadata"
+            )
+        except (ValueError, TypeError):
+            if prepared.get("provider") not in market.PROVIDER_ADJUSTMENT_BASIS:
+                prepared["adjustment_basis"] = "unknown"
+                prepared.setdefault(
+                    "adjustment_basis_source",
+                    "no source adjustment-basis metadata supplied",
+                )
+            else:
+                prepared.pop("adjustment_basis", None)
+    # Volume contract: the API serves volume as a canonical exact
+    # decimal string (fractional volumes such as 32543793.168332
+    # preserved digit for digit, integer volumes as "240" not 240 or
+    # "240.0"; never rounded). An invalid legacy volume must not fail
+    # the identity join; it is restored untouched below.
+    volume = prepared.pop("volume", None)
+    has_volume = "volume" in row
+    enrich_error = None
+    try:
+        enriched = market.enrich_price_row(prepared, listing=listing)
+    except (ValueError, TypeError):
+        enriched = dict(prepared)
+        enrich_error = "identity_enrichment_failed_invalid_stored_field"
+        for field, value in (
+            ("currency", _valid_currency(row.get("currency"))),
+            ("exchange_mic", row.get("exchange_mic")),
+            ("share_class", _valid_share_class(row.get("share_class"))),
+            ("cik", _norm_cik(row.get("cik"))),
+        ):
+            enriched[field] = value
+    if has_volume:
+        try:
+            enriched["volume"] = market.canonical_volume(volume)
+        except (ValueError, TypeError):
+            enriched["volume"] = volume
+    if "open" not in row:
+        enriched.pop("open_null_reason", None)
+    # Instrument ID: keep a stated ID when the join added no new
+    # MIC/share-class information; never serve an UNKNOWN placeholder
+    # ID for a row whose MIC is unknown.
+    stated_instrument = row.get("instrument_id")
+    new_identity_info = (
+        (chosen or {}).get("exchange_mic") not in (None, row.get("exchange_mic"))
+        or (chosen or {}).get("share_class") not in (None, row.get("share_class"))
+    )
+    if stated_instrument and not new_identity_info:
+        enriched["instrument_id"] = stated_instrument
+    elif not enriched.get("exchange_mic"):
+        enriched["instrument_id"] = stated_instrument
+    enriched.setdefault("instrument_id_basis", "local:symbol+exchange_mic+share_class; not FIGI/ISIN/CUSIP")
+    if enriched.get("currency") is None:
+        enriched["currency_reason"] = (
+            row.get("currency_reason") or "not_reported_by_source"
+        )
+    if enriched.get("exchange_mic") is None:
+        enriched["exchange_mic_reason"] = row.get("exchange_mic_reason") or (
+            "ambiguous_symbol_multiple_instruments"
+            if ambiguous
+            else "exchange_not_stated_or_unrecognized_in_directory_or_listings"
+            if candidates
+            else "not_reported_by_source"
+        )
+    enriched.setdefault(
+        "share_class_reason",
+        None
+        if enriched.get("share_class")
+        else "not_stated_by_source_not_inferred_from_symbol",
+    )
+    if enriched.get("share_class") is None and not enriched.get("share_class_reason"):
+        enriched["share_class_reason"] = (
+            "not_stated_by_source_not_inferred_from_symbol"
+        )
+    enriched["cik"] = _norm_cik(enriched.get("cik")) or (
+        chosen.get("cik") if chosen else None
+    )
+    enriched["cik_reason"] = None if enriched["cik"] else (
+        "ambiguous_symbol_multiple_instruments"
+        if ambiguous
+        else "issuer_cik_not_stated_by_source"
+    )
+    enriched["cik_missing_reason"] = enriched["cik_reason"]
+    out = surface_price_fields(enriched)
+    if out.get("currency") is None:
+        out["currency_missing_reason"] = out.get("currency_reason")
+    if out.get("exchange_mic") is None:
+        out["exchange_mic_missing_reason"] = out.get("exchange_mic_reason")
+    out["share_class_missing_reason"] = out.get("share_class_reason")
+    out["instrument_id_missing_reason"] = (
+        None if out.get("instrument_id") else "exchange_mic_unknown"
+    )
+    completeness = market.identity_completeness(out)
+    out.update(completeness)
+    missing_fields = list(completeness["identity_missing_fields"])
+    for field in ("cik", "instrument_id"):
+        if out.get(field) is None and field not in missing_fields:
+            missing_fields.append(field)
+    out["identity_missing_fields"] = missing_fields
+    reasons = [
+        completeness["identity_missing_reason"],
+        f"cik:{out['cik_reason']}" if out.get("cik") is None else None,
+        "instrument_id:exchange_mic_unknown"
+        if out.get("instrument_id") is None
+        else None,
+        enrich_error,
+        "ambiguous_symbol_multiple_instruments" if ambiguous else None,
+    ]
+    out["identity_missing_reason"] = (
+        ";".join(r for r in reasons if r) or None
+    )
+    out["identity_candidate_count"] = len(candidates)
+    if ambiguous:
+        out["identity_candidates"] = candidates
+    out["identity_sources"] = (
+        chosen["sources"] if chosen else index["provenance"]["sources"]
+    )
+    # missing_reason: keep a source-stated reason; otherwise name
+    # the identity gap when the core identity is incomplete. A
+    # missing share class alone is reported via
+    # identity_missing_reason/incomplete_for_valuation.
+    if not out.get("missing_reason") and (
+        out.get("currency") is None
+        or out.get("exchange_mic") is None
+        or out.get("cik") is None
+        or ambiguous
+        or enrich_error
+    ):
+        out["missing_reason"] = out["identity_missing_reason"]
+    return out
+
+
+def _enrich_price_rows(rows, index=None, hint=None):
+    index = index or _identity_index()
+    cache = {}
+    return [
+        _enrich_price_row(row, index, hint=hint, candidate_cache=cache)
+        for row in rows
+    ]
+
+
+def _enrich_action_row(row, index=None, hint=None, candidate_cache=None):
+    """Identity-join one corporate-action row (no price fields)."""
+    if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+        return row
+    index = index or _identity_index()
+    symbol = row["symbol"].strip().upper()
+    if candidate_cache is not None and symbol in candidate_cache:
+        candidates = candidate_cache[symbol]
+    else:
+        candidates = _candidate_instruments(symbol, index)
+        if candidate_cache is not None:
+            candidate_cache[symbol] = candidates
+    chosen, ambiguous = _choose_candidate(row, candidates, hint)
+    out = dict(row)
+    is_dividend = (
+        str(row.get("type") or row.get("kind") or "").lower() == "dividend"
+        or "amount" in row
+    )
+    exchange = (
+        row.get("exchange_mic")
+        or (chosen or {}).get("exchange_mic")
+        or (chosen or {}).get("exchange")
+    )
+    try:
+        identity = market.action_identity(
+            symbol,
+            exchange=exchange,
+            currency=_valid_currency(row.get("currency")),
+            currency_basis=row.get("currency_basis"),
+            share_class=_valid_share_class(row.get("share_class"))
+            or (chosen or {}).get("share_class"),
+            is_dividend=is_dividend,
+        )
+    except (ValueError, TypeError):
+        identity = {}
+    for field, value in identity.items():
+        if out.get(field) is None:
+            out[field] = value
+    if not out.get("exchange_mic"):
+        out["instrument_id"] = row.get("instrument_id")
+    elif not row.get("instrument_id"):
+        out["instrument_id"] = identity.get("instrument_id")
+    out["cik"] = _norm_cik(row.get("cik")) or (chosen or {}).get("cik")
+    out["cik_reason"] = None if out["cik"] else (
+        "ambiguous_symbol_multiple_instruments"
+        if ambiguous
+        else "issuer_cik_not_stated_by_source"
+    )
+    out["cik_missing_reason"] = out["cik_reason"]
+    out.setdefault("share_class", (chosen or {}).get("share_class"))
+    out.setdefault(
+        "share_class_reason",
+        None
+        if out.get("share_class")
+        else "not_stated_by_source_not_inferred_from_symbol",
+    )
+    out["share_class_missing_reason"] = out.get("share_class_reason")
+    out["instrument_id_missing_reason"] = (
+        None if out.get("instrument_id") else "exchange_mic_unknown"
+    )
+    completeness = market.identity_completeness(
+        {
+            "currency": out.get("currency")
+            or (chosen or {}).get("currency"),
+            "exchange_mic": out.get("exchange_mic"),
+            "share_class": out.get("share_class"),
+            "currency_reason": out.get("currency_reason"),
+            "exchange_mic_reason": out.get("exchange_mic_reason"),
+            "share_class_reason": out.get("share_class_reason"),
+        }
+    )
+    out.update(completeness)
+    out["identity_candidate_count"] = len(candidates)
+    if ambiguous:
+        out["identity_candidates"] = candidates
+    out["identity_sources"] = (
+        chosen["sources"] if chosen else index["provenance"]["sources"]
+    )
+    out.setdefault("missing_reason", None)
+    if not out.get("missing_reason") and (
+        out.get("exchange_mic") is None or out.get("cik") is None or ambiguous
+    ):
+        out["missing_reason"] = out.get("identity_missing_reason")
+    return out
+
+
+def _enrich_action_rows(rows, index=None, hint=None):
+    index = index or _identity_index()
+    cache = {}
+    return [
+        _enrich_action_row(row, index, hint=hint, candidate_cache=cache)
+        for row in rows
+    ]
+
+
+def _identity_summary(rows, index):
+    dict_rows = [r for r in rows if isinstance(r, dict)]
+    incomplete = sum(1 for r in dict_rows if not r.get("identity_complete"))
+    return {
+        "identity_complete": bool(dict_rows) and incomplete == 0,
+        "identity_incomplete_count": incomplete,
+        "identity_provenance": index["provenance"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Auth, rate limits, concurrency, security headers
+# --------------------------------------------------------------------------
+
+_general_hits = defaultdict(deque)
+_failed_hits = defaultdict(deque)
+_semaphore = None
+_semaphore_loop = None
+
+
+def _reset_limits():
+    """Test hook: clear rate-limit buckets and the concurrency semaphore."""
+    global _semaphore, _semaphore_loop
+    _general_hits.clear()
+    _failed_hits.clear()
+    _semaphore = None
+    _semaphore_loop = None
+
+
+def _concurrency_semaphore():
+    """One semaphore per event loop, sized by MAX_CONCURRENT_REQUESTS.
+
+    Requests queue for a slot (bounded by CONCURRENCY_WAIT_SECONDS)
+    instead of being rejected immediately: work stays bounded while
+    legitimate bursts of reads still succeed.
+    """
+    global _semaphore, _semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore_loop is not loop:
+        _semaphore = asyncio.Semaphore(_env_int("MAX_CONCURRENT_REQUESTS", 8))
+        _semaphore_loop = loop
+    return _semaphore
+
+
+def _env_int(name, default, minimum=1):
+    try:
+        return max(minimum, int(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+def _prune(bucket, now):
+    while bucket and bucket[0] <= now - 60:
+        bucket.popleft()
+
+
+def _retry_after(bucket, now):
+    if not bucket:
+        return 1
+    return max(1, int(bucket[0] + 60 - now) + 1)
+
+
+def _json(status, payload, headers=None):
+    response = JSONResponse(payload, status)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    for name, value in (headers or {}).items():
+        response.headers[name] = str(value)
+    return response
+
+
+def _authorized(request, secret):
+    header = request.headers.get("authorization", "")
+    parts = header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return secrets.compare_digest(parts[1].strip().encode(), secret.encode())
+
+
+@app.exception_handler(Exception)
+async def unhandled(_request, _exc):
+    return _json(500, {"detail": "INTERNAL_ERROR"})
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    path = request.url.path
+    if path != "/healthz":
+        ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        if len(_general_hits) > 10000:  # bound bucket memory by source IP
+            for hits in (_general_hits, _failed_hits):
+                for stale in [k for k, v in hits.items() if not v or v[-1] <= now - 60]:
+                    del hits[stale]
+        general = _general_hits[ip]
+        _prune(general, now)
+        if len(general) >= _env_int("RATE_LIMIT_PER_MINUTE", 600):
+            return _json(
+                429,
+                {"detail": "RATE_LIMITED"},
+                {"Retry-After": _retry_after(general, now)},
+            )
+        general.append(now)
+
+        secret = os.environ.get("DATA_API_KEY")
+        if not secret:
+            return _json(503, {"detail": "DATA_API_KEY_REQUIRED"})
+        if len(secret) < 32:
+            return _json(503, {"detail": "DATA_API_KEY_TOO_SHORT"})
+        if not _authorized(request, secret):
+            failed = _failed_hits[ip]
+            _prune(failed, now)
+            if len(failed) >= _env_int("FAILED_AUTH_LIMIT_PER_MINUTE", 10):
+                return _json(
+                    429,
+                    {"detail": "RATE_LIMITED"},
+                    {"Retry-After": _retry_after(failed, now)},
+                )
+            failed.append(now)
+            return _json(401, {"detail": "Unauthorized"})
+
+        semaphore = _concurrency_semaphore()
+        try:
+            await asyncio.wait_for(
+                semaphore.acquire(),
+                timeout=_env_int("CONCURRENCY_WAIT_SECONDS", 10),
+            )
+        except TimeoutError:
+            return _json(
+                503, {"detail": "TOO_MANY_CONCURRENT_REQUESTS"}, {"Retry-After": 1}
+            )
+        try:
+            response = await call_next(request)
+        except (FileNotFoundError, sqlite3.Error):
+            return _json(503, {"detail": "DATABASE_UNAVAILABLE"})
+        except Exception:  # noqa: BLE001 - never leak a stack trace
+            log.exception("unhandled error")
+            return _json(500, {"detail": "INTERNAL_ERROR"})
+        finally:
+            semaphore.release()
+    else:
+        try:
+            response = await call_next(request)
+        except Exception:  # noqa: BLE001
+            log.exception("unhandled error")
+            return _json(500, {"detail": "INTERNAL_ERROR"})
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+# --------------------------------------------------------------------------
+# Health / readiness
+# --------------------------------------------------------------------------
+
+
+@app.get("/healthz")
+def health():
+    # Liveness only: read-only SELECT 1, no DDL, never creates the DB.
+    # Breaking change in 0.5.0: a missing database answers
+    # 503 {"alive": false} instead of creating an empty one.
+    try:
+        with closing(_connect(readonly=True)) as db:
+            db.execute("SELECT 1").fetchone()
+    except Exception:  # noqa: BLE001
+        return _json(503, {"alive": False})
+    return {"alive": True}
+
+
+@app.get("/readyz")
+def ready():
+    try:
+        max_age = int(os.getenv("MAX_AGE_SECONDS", "172800"))
+        if max_age < 0:
+            raise ValueError
+    except ValueError:
+        return _json(
+            503,
+            {
+                "ready": False,
+                "detail": "INVALID_MAX_AGE_SECONDS",
+                "missing_stale_or_failed": [],
+            },
+        )
+    requirements = []
+    for item in os.getenv("REQUIRED_DATA", "directory:US").split(","):
+        kind, sep, key = item.strip().partition(":")
+        if not sep or not kind or not key:
+            return _json(
+                503,
+                {
+                    "ready": False,
+                    "detail": "INVALID_REQUIRED_DATA",
+                    "missing_stale_or_failed": [],
+                },
+            )
+        requirements.append((item.strip(), kind, key))
+    missing = []
+    now = datetime.now(UTC)
+    try:
+        with closing(_connect(readonly=True)) as db:
+            for requirement, kind, key in requirements:
+                row = db.execute(
+                    """SELECT s.fetched,j.status FROM snapshots s LEFT JOIN jobs j
+                    USING(dataset,identity) WHERE s.dataset=? AND s.identity=?""",
+                    (kind, key),
+                ).fetchone()
+                fresh = False
+                if row and row[1] == "ok" and isinstance(row[0], str):
+                    try:
+                        fetched = datetime.fromisoformat(
+                            row[0].replace("Z", "+00:00")
+                        )
+                    except ValueError:
+                        fetched = None
+                    if fetched is not None:
+                        if fetched.tzinfo is None:  # naive means UTC
+                            fetched = fetched.replace(tzinfo=UTC)
+                        age = (now - fetched.astimezone(UTC)).total_seconds()
+                        # Future timestamps are not fresh.
+                        fresh = 0 <= age <= max_age
+                if not fresh:
+                    missing.append(requirement)
+    except (FileNotFoundError, sqlite3.Error):
+        return _json(
+            503,
+            {
+                "ready": False,
+                "detail": "DATABASE_UNAVAILABLE",
+                "missing_stale_or_failed": [r for r, _, _ in requirements],
+            },
+        )
+    return JSONResponse(
+        {
+            "ready": not missing,
+            "missing_stale_or_failed": missing,
+            "generated_at": now.isoformat(),
+            "source_url": None,
+            "sources": [],
+            "source_url_missing_reason": "readiness summary, no single source",
+            "retrieved_at": now.isoformat(),
+            "freshness": _unknown_freshness(
+                "per-dataset freshness in missing_stale_or_failed"
+            ),
+            "content_sha256": fingerprint(missing),
+            "source_last_available": None,
+            "missing_reason": (
+                None if not missing else "required_data_missing_stale_or_failed"
+            ),
+            "completeness": completeness_fields(
+                not missing,
+                reason=None
+                if not missing
+                else "required datasets missing, stale or failed",
+            ),
+            **licence_fields(),
+        },
+        503 if missing else 200,
+    )
+
+
+# --------------------------------------------------------------------------
+# Freshness: max-age policy, status labels, per-response freshness block
+# --------------------------------------------------------------------------
+
+# Default max age (seconds) per dataset / market kind, matched to the
+# refresh schedule with grace (5-minute feeds: 3x cadence; daily: 2x).
+# Override per dataset with FRESHNESS_MAX_AGE_<DATASET>=seconds, or for
+# everything without a per-dataset override with
+# FRESHNESS_MAX_AGE_SECONDS. Anything unlisted uses the fallback.
+FRESHNESS_DEFAULT_MAX_AGE = {
+    "news": 900,
+    "signals": 900,
+    "submissions": 3600,
+    "submissions-archive": 3600,
+    "facts": 3600,
+    "directory": 172800,
+    "notices": 172800,
+    "listings": 172800,
+    "macro": 172800,
+    "treasury": 172800,
+    "funds": 172800,
+    "insiders": 172800,
+    "holdings": 172800,
+    "exposure": 172800,
+    "prices": 172800,
+    "actions": 172800,
+}
+FRESHNESS_FALLBACK_MAX_AGE = 172800
+
+# Market kind -> batch kinds that serve it (mirrors all_observations).
+_MARKET_BATCH_KINDS = {
+    "prices": ("prices",),
+    "actions": ("actions", "splits", "dividends"),
+}
+
+STATUS_RULE = (
+    "never=no success ever; fresh=last success within max age "
+    "(a failed attempt since then shows in last_status but does not "
+    "downgrade data still inside its max age); failed=last success "
+    "older than max age and the last attempt failed; stale=last "
+    "success older than max age and the last attempt did not fail"
+)
+
+
+class _FreshnessConfigError(Exception):
+    """Invalid FRESHNESS_MAX_AGE_* value; args[0] is the variable name."""
+
+
+def _freshness_max_age(name, strict=False):
+    """Resolve max age for a dataset/market kind.
+
+    Order: FRESHNESS_MAX_AGE_<NAME>, FRESHNESS_MAX_AGE_SECONDS, then
+    the built-in per-dataset default. An invalid value (non-integer or
+    negative) raises _FreshnessConfigError when strict (the status
+    endpoint answers a readyz-style 503 config error); otherwise it
+    falls back to the built-in default so a config typo never breaks
+    a data read.
+    """
+    default = FRESHNESS_DEFAULT_MAX_AGE.get(name, FRESHNESS_FALLBACK_MAX_AGE)
+    for var in ("FRESHNESS_MAX_AGE_" + name.upper(), "FRESHNESS_MAX_AGE_SECONDS"):
+        raw = os.getenv(var)
+        if raw is None or raw == "":
+            continue
+        try:
+            value = int(raw)
+            if value < 0:
+                raise ValueError
+        except ValueError:
+            if strict:
+                raise _FreshnessConfigError(var)
+            return default
+        return value
+    return default
+
+
+def _parse_stamp(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:  # naive means UTC, as in /readyz
+        stamp = stamp.replace(tzinfo=UTC)
+    return stamp.astimezone(UTC)
+
+
+def _age_seconds(raw, now):
+    stamp = _parse_stamp(raw)
+    if stamp is None:
+        return None
+    return int((now - stamp).total_seconds() // 1)
+
+
+def _freshness_status(age, max_age, last_status, has_success):
+    """fresh|stale|failed|never per STATUS_RULE.
+
+    Future or unparseable success stamps are never fresh.
+    """
+    if not has_success:
+        return "never"
+    if age is not None and 0 <= age <= max_age:
+        return "fresh"
+    if last_status and last_status != "ok":
+        return "failed"
+    return "stale"
+
+
+def _freshness_block(name, last_success, last_status=None, now=None):
+    """Freshness label attached to data responses (additive only)."""
+    now = now or datetime.now(UTC)
+    max_age = _freshness_max_age(name)
+    age = _age_seconds(last_success, now)
+    status = _freshness_status(age, max_age, last_status, last_success is not None)
+    return {
+        "status": status,
+        "age_seconds": age,
+        "stale": status != "fresh",
+        "max_age_seconds": max_age,
+        "last_success": last_success,
+    }
+
+
+def _job_status(dataset, key):
+    """Last refresh outcome for one identity; None if unknown.
+
+    Never raises: freshness labelling must not break a data read.
+    """
+    try:
+        with closing(_connect(readonly=True)) as db:
+            row = db.execute(
+                "SELECT status FROM jobs WHERE dataset=? AND identity=?",
+                (dataset, key),
+            ).fetchone()
+    except (FileNotFoundError, sqlite3.Error):
+        return None
+    return row[0] if row else None
+
+
+def _market_freshness(kind, provider, now=None):
+    """Freshness from the latest batch observed for provider/kind.
+
+    Combined mirrors all_observations' provider set; Massive batches
+    (by provider or by source) are excluded without display rights.
+    Never raises: labelling must not break a data read.
+    """
+    providers = providers_included(provider)
+    kinds = _MARKET_BATCH_KINDS.get(kind, (kind,))
+    latest_raw = None
+    latest_stamp = None
+    try:
+        with closing(_connect(readonly=True)) as db:
+            _register_massive(db)
+            massive = (
+                "" if _massive_authorized() else " AND NOT is_massive_source(source)"
+            )
+            rows = db.execute(
+                "SELECT observed FROM batches WHERE provider IN (%s) "
+                "AND kind IN (%s)%s"
+                % (",".join("?" * len(providers)), ",".join("?" * len(kinds)), massive),
+                (*providers, *kinds),
+            )
+            for (observed,) in rows:
+                stamp = _parse_stamp(observed)
+                if stamp is not None and (
+                    latest_stamp is None or stamp > latest_stamp
+                ):
+                    latest_stamp, latest_raw = stamp, observed
+    except (FileNotFoundError, sqlite3.Error):
+        latest_raw = None
+    return _freshness_block(kind, latest_raw, now=now)
+
+
+def _configured_providers(env=None):
+    """Which optional providers are configured: presence booleans only.
+
+    Values are never returned -- a configured provider shows as true
+    whether its credential is a real key or a placeholder, and the
+    credential itself (or the SEC contact address) never leaves the
+    process. sec = DATA_USER_AGENT declared; massive =
+    MASSIVE_API_KEY present; twelvedata = TWELVE_DATA_API_KEY
+    present; news = NEWS_API_KEY present. Delegates to
+    config.configured_providers when config.py is present (single
+    source of truth for the mapping); the local fallback below
+    mirrors it for checkouts without config.py.
+    """
+    env = os.environ if env is None else env
+    try:
+        from us_equity_data_api import config
+    except ImportError:
+        config = None
+    delegate = getattr(config, "configured_providers", None)
+    if callable(delegate):
+        result = delegate(env)
+        return {
+            name: bool(result.get(name))
+            for name in ("sec", "massive", "twelvedata", "news")
+        }
+
+    def present(*names):
+        return any(str(env.get(name) or "").strip() for name in names)
+
+    return {
+        "sec": present("DATA_USER_AGENT"),
+        "massive": present("MASSIVE_API_KEY"),
+        "twelvedata": present("TWELVE_DATA_API_KEY"),
+        "news": present("NEWS_API_KEY"),
+    }
+
+
+@app.get("/v1/status")
+def status(
+    dataset: str = Query("", max_length=64),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Freshness-labelled inventory: one row per dataset/identity.
+
+    Rows come from jobs LEFT JOIN snapshots (Massive-source snapshots
+    hidden without display rights, as in catalog/coverage), so a
+    failed refresh still lists the last verified snapshot it failed
+    to replace. Summary counts cover the whole (optionally
+    dataset-filtered) inventory, not just the returned page. Market
+    batches are summarised per provider/kind by latest observed.
+    Invalid FRESHNESS_MAX_AGE_* config answers 503, readyz-style.
+    """
+    # Body also carries configured_providers (presence booleans
+    # only, never credential values) and row_counts (cheap
+    # per-dataset/per-table counts); freshness is per dataset and
+    # per market group, plus the top-level freshness block. Kept
+    # out of the docstring so the pinned openapi.json is unchanged.
+    now = datetime.now(UTC)
+    max_ages = {}
+
+    def max_age_for(name):
+        if name not in max_ages:
+            max_ages[name] = _freshness_max_age(name, strict=True)
+        return max_ages[name]
+
+    try:
+        # Validate config for every known name up front, even ones
+        # with no rows yet, so a typo surfaces here deterministically.
+        for name in set(FRESHNESS_DEFAULT_MAX_AGE) | DATASETS | {"dividends", "splits"}:
+            max_age_for(name)
+    except _FreshnessConfigError as exc:
+        return _json(
+            503, {"detail": "INVALID_FRESHNESS_MAX_AGE", "variable": str(exc)}
+        )
+    massive = (
+        ""
+        if _massive_authorized()
+        else "AND (s.source IS NULL OR NOT is_massive_source(s.source))"
+    )
+    try:
+        with closing(_connect(readonly=True)) as db:
+            _register_massive(db)
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if not {"jobs", "snapshots"} <= tables:
+                raise HTTPException(503, "DATABASE_UNAVAILABLE")
+            rows = db.execute(
+                f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched,
+                s.source,s.sha256
+                FROM jobs j LEFT JOIN snapshots s USING(dataset,identity)
+                WHERE (?='' OR j.dataset=?) {massive}
+                ORDER BY j.dataset,j.identity""",
+                (dataset, dataset),
+            ).fetchall()
+            batch_rows = []
+            if "batches" in tables:
+                batch_where = (
+                    "" if _massive_authorized() else "WHERE NOT is_massive_source(source)"
+                )
+                batch_rows = db.execute(
+                    f"SELECT provider,kind,observed,source FROM batches {batch_where}"
+                ).fetchall()
+            # Cheap row counts (indexed COUNT/GROUP BY, no payload
+            # reads). Massive-source rows stay hidden without display
+            # rights, exactly as in the datasets/market lists above,
+            # so counts cannot leak a hidden provider's footprint.
+            row_counts = {"datasets": {}, "market": {}, "tables": {}}
+            snapshot_where = (
+                "WHERE (?='' OR dataset=?)"
+                if _massive_authorized()
+                else "WHERE (?='' OR dataset=?) "
+                "AND (source IS NULL OR NOT is_massive_source(source))"
+            )
+            row_counts["datasets"] = {
+                name: count
+                for name, count in db.execute(
+                    f"SELECT dataset,count(*) FROM snapshots "
+                    f"{snapshot_where} GROUP BY dataset",
+                    (dataset, dataset),
+                )
+            }
+            for table in ("snapshots", "jobs", "batches", "observations"):
+                if table not in tables:
+                    continue
+                if table == "snapshots" and not _massive_authorized():
+                    count = db.execute(
+                        "SELECT count(*) FROM snapshots WHERE source IS NULL "
+                        "OR NOT is_massive_source(source)"
+                    ).fetchone()[0]
+                elif table in ("batches", "observations") and (
+                    not _massive_authorized()
+                ):
+                    count = db.execute(
+                        f"SELECT count(*) FROM {table} "
+                        "WHERE provider != 'massive'"
+                    ).fetchone()[0]
+                else:
+                    count = db.execute(
+                        f"SELECT count(*) FROM {table}"
+                    ).fetchone()[0]
+                row_counts["tables"][table] = count
+            if "observations" in tables:
+                market_where = (
+                    "" if _massive_authorized() else "WHERE provider != 'massive'"
+                )
+                row_counts["market"] = {
+                    f"{provider}/{kind}": count
+                    for provider, kind, count in db.execute(
+                        "SELECT provider,kind,count(*) FROM observations "
+                        f"{market_where} GROUP BY provider,kind"
+                    )
+                }
+    except HTTPException:
+        raise
+    except (FileNotFoundError, sqlite3.Error):
+        raise HTTPException(503, "DATABASE_UNAVAILABLE")
+
+    entries = []
+    summary = {"fresh": 0, "stale": 0, "failed": 0, "never": 0}
+    try:
+        for ds, identity, attempted, last_status, fetched, source, digest in rows:
+            max_age = max_age_for(ds)
+            age = _age_seconds(fetched, now)
+            label = _freshness_status(age, max_age, last_status, fetched is not None)
+            summary[label] += 1
+            entries.append(
+                {
+                    "dataset": ds,
+                    "identity": identity,
+                    "last_attempt": attempted,
+                    "last_status": last_status,
+                    "last_success": fetched,
+                    "age_seconds": age,
+                    "max_age_seconds": max_age,
+                    "status": label,
+                    "source": source,
+                    "source_url": source,
+                    "sources": [source] if source else [],
+                    "retrieved_at": fetched,
+                    "content_sha256": digest,
+                    "freshness": _freshness_block(
+                        ds, fetched, last_status, now=now
+                    ),
+                    "completeness": completeness_fields(
+                        None,
+                        reason="snapshot integrity verified on read; "
+                        "source coverage completeness not asserted",
+                    ),
+                    "missing_reason": (
+                        None
+                        if fetched
+                        else "never_ingested_or_last_refresh_failed"
+                    ),
+                    "source_last_available": fetched,
+                    **licence_fields(source),
+                }
+            )
+        market_groups = {}
+        for provider, kind, observed, source in batch_rows:
+            group = market_groups.setdefault(
+                (provider, kind),
+                {"batches": 0, "latest": None, "stamp": None, "sources": set()},
+            )
+            group["batches"] += 1
+            if source:
+                group["sources"].add(source)
+            stamp = _parse_stamp(observed)
+            if stamp is not None and (group["stamp"] is None or stamp > group["stamp"]):
+                group["stamp"], group["latest"] = stamp, observed
+        market_entries = []
+        for (provider, kind), group in sorted(market_groups.items()):
+            max_age = max_age_for(kind)
+            age = _age_seconds(group["latest"], now)
+            market_entries.append(
+                {
+                    "provider": provider,
+                    "kind": kind,
+                    "latest_observed": group["latest"],
+                    "age_seconds": age,
+                    "max_age_seconds": max_age,
+                    "status": _freshness_status(
+                        age, max_age, None, group["latest"] is not None
+                    ),
+                    "batches": group["batches"],
+                    "sources": sorted(group["sources"]),
+                    "source_url": (
+                        sorted(group["sources"])[0]
+                        if len(group["sources"]) == 1
+                        else None
+                    ),
+                    "retrieved_at": group["latest"],
+                    "source_last_available": group["latest"],
+                    "missing_reason": None,
+                    "freshness": _freshness_block(kind, group["latest"], now=now),
+                    "completeness": completeness_fields(
+                        None,
+                        reason="per-partition completeness is reported "
+                        "on market reads, not summarised here",
+                    ),
+                    **licence_fields(None, provider),
+                }
+            )
+    except _FreshnessConfigError as exc:
+        return _json(
+            503, {"detail": "INVALID_FRESHNESS_MAX_AGE", "variable": str(exc)}
+        )
+    page = entries[offset : offset + limit]
+    all_sources = sorted(
+        {e["source"] for e in entries if e["source"]}
+        | {s for m in market_entries for s in m["sources"]}
+    )
+    latest_success = max(
+        (e["last_success"] for e in entries if e["last_success"]), default=None
+    )
+    return {
+        "generated_at": now.isoformat(),
+        "status_rule": STATUS_RULE,
+        "total": len(entries),
+        "limit": limit,
+        "offset": offset,
+        "summary": summary,
+        "configured_providers": _configured_providers(),
+        "row_counts": row_counts,
+        "datasets": page,
+        "market": market_entries,
+        **_envelope(
+            sources=all_sources,
+            retrieved_at=latest_success,
+            freshness=_unknown_freshness(
+                "per-dataset freshness is in datasets[]/market[]; "
+                "summary counts fresh/stale/failed/never"
+            ),
+            complete=summary["stale"] == summary["failed"] == summary["never"] == 0,
+            completeness_reason=(
+                None
+                if summary["stale"] == summary["failed"] == summary["never"] == 0
+                else "some datasets are stale, failed or never ingested; "
+                "see summary and per-dataset missing_reason"
+            ),
+            content_sha256=fingerprint(page),
+            hash_scope="returned datasets page",
+            missing_reason=(
+                None
+                if summary["never"] == 0
+                else "some datasets never ingested; see datasets[]"
+            ),
+            source_last_available=latest_success,
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
+# Coverage / catalog (Massive-source rows hidden without display rights)
+# --------------------------------------------------------------------------
+
+
+def _register_massive(db):
+    db.create_function(
+        "is_massive_source", 1, lambda s: 1 if _is_massive_source(s) else 0
+    )
+
+
+@app.get("/v1/scheduler/health")
+def scheduler_health(request: Request):
+    """Collector health: last/next run, success/failure, stale sources.
+
+    Academic purposes, not production. Always 200 when authenticated;
+    the body's healthy flag carries the verdict.
+    """
+    # Auth + rate limit enforced by guard middleware (all but /healthz).
+    body = scheduler.scheduler_health(env=os.environ)
+    body.pop("state_path", None)  # never leak local filesystem paths
+    # Presence booleans only, as on /v1/status; never credential values.
+    body["configured_providers"] = _configured_providers()
+    body.update(licence_fields())
+    return body
+
+
+@app.get("/v1/coverage")
+def coverage(
+    limit: int = Query(500, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Snapshot inventory with per-input provenance and licence scope.
+
+    Sources without display rights are hidden. Each input carries
+    source_url, retrieved_at, content_sha256, freshness,
+    completeness, missing_reason, source_last_available and
+    usage_scope/display_rights; per-dataset summaries carry the
+    newest source date and whether it is stale.
+    """
+    where = "" if _massive_authorized() else "WHERE NOT is_massive_source(source)"
+    with closing(_connect(readonly=True)) as db:
+        _register_massive(db)
+        total = db.execute(f"SELECT count(*) FROM snapshots {where}").fetchone()[0]
+        inventory = []
+        for k, i, d, source, fetched in db.execute(
+            f"SELECT dataset,identity,sha256,source,fetched FROM snapshots {where} "
+            "ORDER BY dataset,identity LIMIT ? OFFSET ?",
+            (limit, offset),
+        ):
+            freshness = _freshness_block(k, fetched)
+            inventory.append(
+                {
+                    "dataset": k,
+                    "identity": i,
+                    "receipt": "/v1/evidence/" + d,
+                    "source": source,
+                    "source_url": source,
+                    "sources": [source] if source else [],
+                    "retrieved_at": fetched,
+                    "content_sha256": d,
+                    "freshness": freshness,
+                    "stale": freshness["stale"],
+                    "completeness": completeness_fields(
+                        None,
+                        reason="snapshot integrity verified on read; "
+                        "source coverage completeness not asserted",
+                    ),
+                    "missing_reason": None,
+                    "source_last_available": fetched,
+                    **licence_fields(source),
+                }
+            )
+        rows = db.execute(
+            f"SELECT dataset,count(*),min(fetched),max(fetched) FROM snapshots {where} "
+            "GROUP BY dataset"
+        ).fetchall()
+        snapshots = {}
+        for k, n, a, b in rows:
+            freshness = _freshness_block(k, b)
+            snapshots[k] = {
+                "count": n,
+                "oldest": a,
+                "newest": b,
+                "source_last_available": b,
+                "freshness": freshness,
+                "stale": freshness["stale"],
+                "missing_reason": None,
+                "usage_scope": provenance.usage_scope(),
+                "usage_scopes_allowed": list(USAGE_SCOPES_ALLOWED),
+                "valuation_eligible": False,
+            }
+        all_sources = sorted(
+            {r[0] for r in db.execute(f"SELECT DISTINCT source FROM snapshots {where}")}
+        )
+        newest = max((b for _, _, _, b in rows if b), default=None)
+        return {
+            "inputs": inventory,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "count_rule": "count active snapshots by dataset",
+            "snapshots": snapshots,
+            "market_sources": [
+                "archive",
+                "dolt",
+                "apple",
+                "massive (permission required)",
+            ],
+            "unsupported": ["estimates"],
+            **_envelope(
+                sources=all_sources,
+                retrieved_at=newest,
+                freshness=_unknown_freshness(
+                    "per-input and per-dataset freshness included"
+                ),
+                complete=None,
+                completeness_reason=(
+                    "inventory of stored snapshots; source coverage "
+                    "completeness not asserted"
+                ),
+                content_sha256=fingerprint(inventory),
+                hash_scope="returned inputs page",
+                missing_reason=(
+                    None if total else "no_snapshots_ingested"
+                ),
+                source_last_available=newest,
+            ),
+        }
+
+
+@app.get("/v1/catalog")
+def catalog(
+    dataset: str = Query("", max_length=64),
+    prefix: str = Query("", max_length=128),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Dataset/identity catalog; each row carries provenance + licence.
+
+    Rows include source_url, retrieved_at, content_sha256,
+    freshness, completeness, missing_reason, source_last_available,
+    usage_scope and display_rights per source. Sources without
+    display rights are hidden. The bare-list shape is kept for
+    backward compatibility, so the envelope lives on each row.
+    """
+    massive = (
+        ""
+        if _massive_authorized()
+        else "AND (s.source IS NULL OR NOT is_massive_source(s.source))"
+    )
+    with closing(_connect(readonly=True)) as db:
+        _register_massive(db)
+        db.row_factory = sqlite3.Row
+        rows = []
+        for row in db.execute(
+            f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched,s.sha256,s.source
+        FROM jobs j LEFT JOIN snapshots s USING(dataset,identity)
+        WHERE (?='' OR j.dataset=?) AND substr(j.identity,1,length(?))=?
+        {massive}
+        ORDER BY j.dataset,j.identity LIMIT ? OFFSET ?""",
+            (dataset, dataset, prefix, prefix, limit, offset),
+        ):
+            entry = dict(row)
+            freshness = _freshness_block(
+                entry["dataset"], entry["fetched"], entry["status"]
+            )
+            entry.update(
+                source_url=entry["source"],
+                sources=[entry["source"]] if entry["source"] else [],
+                retrieved_at=entry["fetched"],
+                content_sha256=entry["sha256"],
+                freshness=freshness,
+                stale=freshness["stale"],
+                completeness=completeness_fields(
+                    None,
+                    reason="snapshot integrity verified on read; "
+                    "source coverage completeness not asserted",
+                ),
+                missing_reason=(
+                    None
+                    if entry["fetched"]
+                    else "never_ingested_or_last_refresh_failed"
+                ),
+                source_last_available=entry["fetched"],
+                **licence_fields(entry["source"]),
+            )
+            rows.append(entry)
+        return rows
+
+
+# --------------------------------------------------------------------------
+# Issuer / dataset reads
+# --------------------------------------------------------------------------
+
+
+@app.get("/v1/securities")
+def securities(
+    q: str = Query("", max_length=100),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(50, ge=1, le=500),
+):
+    doc = _read("directory", "US")
+    data = doc.get("data")
+    if not isinstance(data, list):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    rows = []
+    for r in data:
+        if not isinstance(r, dict):
+            continue
+        ticker = r.get("ticker") if isinstance(r.get("ticker"), str) else ""
+        name = r.get("name") if isinstance(r.get("name"), str) else ""
+        if q.upper() in ticker.upper() or q.casefold() in name.casefold():
+            rows.append(r)
+    index = _identity_index()
+    page = []
+    for r in rows[offset : offset + limit]:
+        row = dict(r)
+        ticker = row.get("ticker") if isinstance(row.get("ticker"), str) else ""
+        candidates = _candidate_instruments(ticker, index) if ticker else []
+        chosen, ambiguous = _choose_candidate(
+            {"cik": row.get("cik")}, candidates
+        )
+        row["cik10"] = _norm_cik(row.get("cik"))
+        if chosen is not None and not ambiguous:
+            row.update(
+                exchange_mic=chosen["exchange_mic"],
+                currency=chosen["currency"],
+                share_class=chosen["share_class"],
+                share_class_reason=chosen["share_class_reason"],
+                instrument_id=chosen["instrument_id"],
+                identity_complete=chosen["identity_complete"],
+                identity_missing_reason=chosen["identity_missing_reason"],
+            )
+        else:
+            row.update(
+                exchange_mic=None,
+                currency=None,
+                share_class=None,
+                share_class_reason="not_stated_by_source_not_inferred_from_symbol",
+                instrument_id=None,
+                identity_complete=False,
+                identity_missing_reason=(
+                    "ambiguous_symbol_multiple_instruments"
+                    if ambiguous
+                    else "instrument_not_resolved"
+                ),
+                identity_candidates=candidates,
+            )
+        page.append(row)
+    doc.update(total=len(rows), data=page)
+    doc["identity_provenance"] = index["provenance"]
+    evidence = doc.setdefault("evidence", {})
+    if isinstance(evidence, dict):
+        evidence["returned_rows"] = [
+            {
+                "id": fingerprint([doc.get("source_sha256"), r]),
+                "filtered_index": offset + i,
+            }
+            for i, r in enumerate(doc["data"])
+        ]
+    if not rows:
+        doc["missing_reason"] = "no_securities_matching_query"
+    return _enrich_doc(doc, "directory", "US")
+
+
+def _validate_cik(cik):
+    """Padded CIK or honest 422 (zero is not a CIK)."""
+    padded = _norm_cik(cik)
+    if padded is None:
+        raise HTTPException(422, "INVALID_CIK")
+    return padded
+
+
+def _cik_identity_fields(cik, index=None):
+    """Identity fields for a CIK route; instrument only if unique."""
+    index = index or _identity_index()
+    tickers, candidates = _cik_candidates(cik, index)
+    if len(candidates) == 1:
+        fields = _identity_fields(candidates[0])
+    else:
+        fields = {
+            "symbol": tickers[0] if len(tickers) == 1 else None,
+            "cik": cik,
+            "cik_missing_reason": None,
+            "instrument_id": None,
+            "instrument_id_missing_reason": (
+                "multiple_instruments_for_cik"
+                if candidates
+                else "no_instrument_in_directory_for_cik"
+            ),
+            "identity_complete": False,
+            "identity_missing_reason": (
+                "multiple_instruments_for_cik"
+                if candidates
+                else "no_instrument_in_directory_for_cik"
+            ),
+        }
+    fields["tickers"] = tickers
+    fields["instrument_candidates"] = candidates
+    fields["identity_provenance"] = index["provenance"]
+    return fields
+
+
+def _profile_doc(cik_key, identity):
+    doc = _read("submissions", cik_key)
+    data = doc.get("data")
+    if not isinstance(data, dict):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    doc["data"] = {
+        k: data.get(k)
+        for k in (
+            "name",
+            "cik",
+            "sic",
+            "sicDescription",
+            "tickers",
+            "exchanges",
+            "fiscalYearEnd",
+            "formerNames",
+        )
+    }
+    doc.update(identity)
+    doc["cik"] = cik_key
+    return _enrich_doc(doc, "submissions", cik_key)
+
+
+@app.get("/v1/issuers/{symbol}")
+def profile(symbol: str = PathParam(..., min_length=1, max_length=32)):
+    """Issuer profile by symbol; resolved CIK + instrument included.
+
+    Ambiguous symbol/share class is 409 with candidates; prefer
+    /v1/companies/{cik}/profile for stable identity.
+    """
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    identity = _identity_fields(candidate)
+    identity["identity_provenance"] = index["provenance"]
+    return _profile_doc(candidate["cik"], identity)
+
+
+def _load_filings(cik_key):
+    """Submissions doc + merged filing table for one CIK.
+
+    Follows filings.files archive pages stored at ingest time and
+    merges with recent, deduplicated by accession. A page that was
+    never ingested is reported as missing, never silently treated
+    as a complete history. A CIK with no ingested submissions
+    snapshot raises the honest 404 NOT_INGESTED from _read: it
+    means "not stored locally", not "company does not exist".
+    """
+    doc = _read("submissions", cik_key)
+    data = doc.get("data")
+    recent = (
+        data.get("filings", {}).get("recent")
+        if isinstance(data, dict) and isinstance(data.get("filings"), dict)
+        else None
+    )
+    if not isinstance(recent, dict) or not isinstance(recent.get("form"), list):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    try:
+        archive_refs = ingest.submission_archive_refs(data)
+    except ValueError:
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    tables = [recent]
+    missing_archives = []
+    archive_sources = []
+    for name in archive_refs:
+        try:
+            page = _read(
+                "submissions-archive", ingest.archive_identity(cik_key, name)
+            )
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                missing_archives.append(name)
+                continue
+            raise
+        if not isinstance(page.get("data"), dict):
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        tables.append(page["data"])
+        if page.get("source"):
+            archive_sources.append(page["source"])
+    try:
+        merged = ingest.merge_filing_tables(tables)
+    except ValueError:
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    return doc, data, merged, archive_refs, missing_archives, archive_sources
+
+
+def _normalized_filing(row, cik_key):
+    """Clean filing schema shared by symbol- and CIK-keyed routes."""
+    try:
+        cik_int = int(cik_key)
+    except (TypeError, ValueError):
+        cik_int = None
+    accession = row.get("accessionNumber")
+    if not isinstance(accession, str) or not accession:
+        accession = None
+    form = row.get("form") if isinstance(row.get("form"), str) else None
+    primary = row.get("primaryDocument")
+    if not isinstance(primary, str) or not primary:
+        primary = None
+    primary_url = None
+    primary_reason = None
+    if accession and cik_int is not None and primary:
+        segments = primary.split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            primary_reason = "primary_document_path_not_safe_to_link"
+        else:
+            primary_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{cik_int}/"
+                f"{accession.replace('-', '')}/"
+                + "/".join(quote(seg) for seg in segments)
+            )
+    elif primary is None:
+        primary_reason = "primary_document_not_reported_by_source"
+    period = row.get("reportDate")
+    if not isinstance(period, str) or not period:
+        period = None
+    return {
+        "cik": str(cik_key).zfill(10) if cik_key else None,
+        "accession": accession,
+        "form": form,
+        "filed_at": row.get("filingDate"),
+        "accepted_at": row.get("acceptanceDateTime"),
+        "period": period,
+        "period_missing_reason": (
+            None if period else "report_date_not_reported_by_source"
+        ),
+        "primary_document": primary,
+        "primary_document_url": primary_url,
+        "primary_document_url_missing_reason": primary_reason,
+        "filing_index_url": (
+            f"https://www.sec.gov/Archives/edgar/data/{cik_int}/"
+            f"{accession.replace('-', '')}/{accession}-index.html"
+            if cik_int is not None and accession
+            else None
+        ),
+        "is_amendment": bool(form and form.upper().endswith("/A")),
+        "items": row.get("items"),
+        "size": row.get("size"),
+        "is_xbrl": row.get("isXBRL"),
+        "is_inline_xbrl": row.get("isInlineXBRL"),
+        "missing_reason": None,
+    }
+
+
+def _filings_page(cik_key, form, offset, limit, normalized_only, identity=None):
+    doc, data, table, archive_refs, missing_archives, archive_sources = (
+        _load_filings(cik_key)
+    )
+    # Filter to indices first; build row dicts only for the page.
+    indices = [
+        i
+        for i, f in enumerate(table["form"])
+        if not form or (isinstance(f, str) and f == form.upper())
+    ]
+    rows = []
+    for i in indices[offset : offset + limit]:
+        raw_row = {
+            k: (v[i] if isinstance(v, list) and i < len(v) else None)
+            for k, v in table.items()
+        }
+        normalized = _normalized_filing(raw_row, cik_key)
+        if normalized_only:
+            rows.append(normalized)
+        else:
+            # Backward compatible: raw SEC column names stay, the
+            # normalized fields are added alongside them.
+            raw_row["filing_url"] = normalized["filing_index_url"]
+            raw_row.update(normalized)
+            rows.append(raw_row)
+    sources = sorted(
+        {s for s in [doc.get("source"), *archive_sources] if s}
+    )
+    doc.update(
+        scope=(
+            "SEC submissions recent plus archived filings.files pages"
+            if not missing_archives
+            else "SEC submissions recent plus ingested archive pages; "
+            "history incomplete, archive pages missing"
+        ),
+        cik=str(cik_key).zfill(10),
+        form_filter=form.upper() if form else None,
+        total=len(indices),
+        limit=limit,
+        offset=offset,
+        data=rows,
+        archive_pages_expected=len(archive_refs),
+        archive_pages_loaded=len(archive_refs) - len(missing_archives),
+        archive_pages_missing=missing_archives,
+        history_complete=not missing_archives,
+        sources=sources,
+        missing_reason=(
+            None
+            if indices
+            else "no_filings_matching_form"
+            if form
+            else "no_filings_in_submissions_snapshot"
+        ),
+    )
+    if identity:
+        doc.update(identity)
+        doc["cik"] = str(cik_key).zfill(10)
+    return _enrich_doc(
+        doc,
+        "submissions",
+        cik_key,
+        complete=not missing_archives,
+        completeness_reason=(
+            None
+            if not missing_archives
+            else "archive pages missing: " + ", ".join(missing_archives)
+        ),
+    )
+
+
+@app.get("/v1/issuers/{symbol}/filings")
+def filings(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    form: str | None = Query(None, max_length=32),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Filings by ticker (raw SEC columns plus normalized fields).
+
+    Prefer the CIK-keyed route for stable identity: tickers can be
+    reused or ambiguous. history_complete=false means archive pages
+    were never ingested; the rows served are flagged, not hidden.
+    """
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    identity = _identity_fields(candidate)
+    identity["identity_provenance"] = index["provenance"]
+    return _filings_page(
+        candidate["cik"], form, offset, limit, False, identity
+    )
+
+
+@app.get("/v1/companies/{cik}/filings")
+def company_filings(
+    cik: str = PathParam(
+        ..., pattern=r"^[0-9]{1,10}$", description="SEC CIK, 1-10 digits"
+    ),
+    form: str | None = Query(
+        None, max_length=32, description="Exact form filter, e.g. 10-K"
+    ),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Filings by CIK: clean, versioned, normalized schema.
+
+    Each row: cik, accession, form, filed_at, accepted_at, period
+    (null plus period_missing_reason when unreported),
+    primary_document, primary_document_url, filing_index_url,
+    is_amendment. Pagination via limit/offset with total. A form
+    filter matching nothing is 200 with total=0 and missing_reason,
+    not 404. 404 NOT_INGESTED means no submissions snapshot is
+    stored locally for this CIK; it does not assert the company
+    does not exist. Same bearer auth as every other /v1 route.
+    """
+    cik_key = _validate_cik(cik)
+    return _filings_page(
+        cik_key, form, offset, limit, True, _cik_identity_fields(cik_key)
+    )
+
+
+def _facts_doc(cik_key, concept, taxonomy, identity):
+    # Whole document by design; core caches the verified read.
+    doc = _read("facts", cik_key)
+    if concept:
+        data = doc.get("data")
+        try:
+            doc["data"] = data["facts"][taxonomy][concept]
+        except (KeyError, TypeError):
+            raise HTTPException(404, "CONCEPT_NOT_REPORTED")
+        doc.update(taxonomy=taxonomy, concept=concept)
+    doc.update(identity)
+    doc["cik"] = cik_key
+    return _enrich_doc(doc, "facts", cik_key)
+
+
+@app.get("/v1/issuers/{symbol}/facts")
+def facts(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    concept: str | None = Query(None, max_length=128),
+    taxonomy: str = Query("us-gaap", max_length=64),
+):
+    """Company facts by symbol; resolved CIK + instrument included.
+
+    Ambiguous symbol/share class is 409 with candidates; prefer
+    /v1/companies/{cik}/facts.
+    """
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    identity = _identity_fields(candidate)
+    identity["identity_provenance"] = index["provenance"]
+    return _facts_doc(candidate["cik"], concept, taxonomy, identity)
+
+
+def _submissions_doc(cik_key, identity):
+    # Whole document by design; core caches the verified read.
+    doc = _read("submissions", cik_key)
+    doc.update(identity)
+    doc["cik"] = cik_key
+    return _enrich_doc(doc, "submissions", cik_key)
+
+
+@app.get("/v1/issuers/{symbol}/submissions")
+def submissions(symbol: str = PathParam(..., min_length=1, max_length=32)):
+    """Submissions document by symbol; resolved CIK included.
+
+    Ambiguous symbol/share class is 409 with candidates; prefer
+    /v1/companies/{cik}/submissions.
+    """
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    identity = _identity_fields(candidate)
+    identity["identity_provenance"] = index["provenance"]
+    return _submissions_doc(candidate["cik"], identity)
+
+
+@app.get("/v1/treasury/{year}")
+def treasury(year: int = PathParam(..., ge=1900, le=2100)):
+    return _enrich_doc(_read("treasury", str(year)), "treasury", str(year))
+
+
+@app.get("/v1/data/{dataset}/{key}")
+def dataset_rows(
+    dataset: str = PathParam(..., min_length=1, max_length=64),
+    key: str = PathParam(..., min_length=1, max_length=128),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    symbol: str = Query("", max_length=32),
+):
+    if dataset not in DATASETS:
+        raise HTTPException(404, "UNKNOWN_DATASET")
+    doc = _read(dataset, key)  # rights-checked in core
+    rows = doc.get("data")
+    if not isinstance(rows, list):
+        raise HTTPException(400, "Use the issuer endpoints")
+    if symbol:
+        rows = [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and isinstance(r.get("symbol") or r.get("ticker"), str)
+            and (r.get("symbol") or r.get("ticker")).upper() == symbol.upper()
+        ]
+    page = rows[offset : offset + limit]
+    if dataset in ("prices", "actions", "directory", "listings"):
+        # Identity join: currency/exchange_mic/instrument_id/
+        # share_class/cik from directory+listings where supported;
+        # unenrichable rows are flagged identity_complete=false
+        # with identity_missing_reason, never relabelled.
+        index = _identity_index()
+        if dataset == "prices":
+            page = _enrich_price_rows(page, index)
+        elif dataset == "actions":
+            page = _enrich_action_rows(page, index)
+        else:
+            enriched_page = []
+            for r in page:
+                if not isinstance(r, dict):
+                    enriched_page.append(r)
+                    continue
+                row = dict(r)
+                ticker = row.get("symbol") or row.get("ticker")
+                candidates = (
+                    _candidate_instruments(ticker, index)
+                    if isinstance(ticker, str)
+                    else []
+                )
+                chosen, ambiguous = _choose_candidate(row, candidates)
+                row["cik10"] = _norm_cik(row.get("cik")) or (
+                    chosen or {}
+                ).get("cik")
+                if chosen is not None and not ambiguous:
+                    for field in (
+                        "exchange_mic",
+                        "currency",
+                        "share_class",
+                        "share_class_reason",
+                        "instrument_id",
+                        "identity_complete",
+                        "identity_missing_reason",
+                    ):
+                        row.setdefault(field, chosen[field])
+                else:
+                    row.update(
+                        identity_complete=False,
+                        identity_missing_reason=(
+                            "ambiguous_symbol_multiple_instruments"
+                            if ambiguous
+                            else "instrument_not_resolved"
+                        ),
+                        identity_candidates=candidates,
+                    )
+                enriched_page.append(row)
+            page = enriched_page
+        doc.update(_identity_summary(page, index))
+        if dataset == "prices":
+            dates = [
+                r["date"]
+                for r in rows
+                if isinstance(r, dict) and isinstance(r.get("date"), str)
+            ]
+            if dates:
+                doc["source_last_available"] = max(dates)
+    doc.update(total=len(rows), limit=limit, offset=offset, data=page)
+    if not rows:
+        doc["missing_reason"] = (
+            "no_rows_matching_symbol" if symbol else "snapshot_has_no_rows"
+        )
+    evidence = doc.setdefault("evidence", {})
+    if isinstance(evidence, dict):
+        evidence["returned_rows"] = [
+            {
+                "id": fingerprint([doc.get("source_sha256"), r]),
+                "filtered_index": offset + i,
+            }
+            for i, r in enumerate(doc["data"])
+        ]
+    # A failed refresh never blocks the read: the last verified
+    # snapshot is served, labelled stale/failed by its age.
+    doc["freshness"] = _freshness_block(
+        dataset, doc.get("stored_at"), _job_status(dataset, key)
+    )
+    return _enrich_doc(doc, dataset, key)
+
+
+STATEMENT_CONCEPTS = {
+    "income": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "SalesRevenueNet",
+        "CostOfRevenue",
+        "CostOfGoodsAndServicesSold",
+        "GrossProfit",
+        "OperatingIncomeLoss",
+        "NetIncomeLoss",
+        "EarningsPerShareDiluted",
+        "IncomeTaxExpenseBenefit",
+        "InterestExpense",
+        "ResearchAndDevelopmentExpense",
+    ],
+    "balance": [
+        "Assets",
+        "Liabilities",
+        "AssetsCurrent",
+        "LiabilitiesCurrent",
+        "StockholdersEquity",
+        "CashAndCashEquivalentsAtCarryingValue",
+        "LongTermDebt",
+        "InventoryNet",
+        "AccountsReceivableNetCurrent",
+        "RetainedEarningsAccumulatedDeficit",
+    ],
+    "cash": [
+        "NetCashProvidedByUsedInOperatingActivities",
+        "NetCashProvidedByUsedInFinancingActivities",
+        "NetCashProvidedByUsedInInvestingActivities",
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+        "DepreciationDepletionAndAmortization",
+        "PaymentsOfDividends",
+        "PaymentsForRepurchaseOfCommonStock",
+    ],
+}
+
+
+def _statements_doc(cik_key, statement, identity):
+    concepts = STATEMENT_CONCEPTS
+    if statement not in concepts:
+        raise HTTPException(404, "UNKNOWN_STATEMENT")
+    doc = _read("facts", cik_key)
+    data = doc.get("data")
+    all_facts = data.get("facts") if isinstance(data, dict) else None
+    facts_map = all_facts.get("us-gaap", {}) if isinstance(all_facts, dict) else {}
+    if not isinstance(facts_map, dict):
+        facts_map = {}
+    doc.update(
+        data={k: facts_map[k] for k in concepts[statement] if k in facts_map},
+        missing=[k for k in concepts[statement] if k not in facts_map],
+        scope="Selected reported US GAAP concepts, all durations",
+    )
+    if statement == "income" and isinstance(data, dict):
+        # Canonical cost-of-revenue decision per annual period:
+        # reconciliation-based, fail-closed, with rejected candidates
+        # and reasons preserved. Raw concepts above stay verbatim.
+        doc["selections"] = {
+            "cost_of_revenue": annual_cost_of_revenue_selections(
+                data, cik=cik_key
+            )
+        }
+    if not doc["data"]:
+        raise HTTPException(404, "NO_MATCHING_CONCEPTS")
+    if doc["missing"]:
+        doc["missing_reason"] = "concepts_not_reported:" + ",".join(doc["missing"])
+    doc.update(identity)
+    doc["cik"] = cik_key
+    return _enrich_doc(
+        doc,
+        "facts",
+        cik_key,
+        complete=not doc["missing"],
+        completeness_reason=(
+            None
+            if not doc["missing"]
+            else "selected concepts not reported; see missing"
+        ),
+    )
+
+
+@app.get("/v1/stocks/{symbol}/statements/{statement}")
+def statements(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    statement: str = PathParam(..., min_length=1, max_length=32),
+):
+    """Selected statement concepts by symbol; resolved CIK included.
+
+    Ambiguous symbol/share class is 409 with candidates.
+    """
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    identity = _identity_fields(candidate)
+    identity["identity_provenance"] = index["provenance"]
+    return _statements_doc(candidate["cik"], statement, identity)
+
+
+@app.get("/v1/companies/{cik}/statements/{statement}")
+def company_statements(
+    cik: str = PathParam(..., pattern=r"^[0-9]{1,10}$"),
+    statement: str = PathParam(..., min_length=1, max_length=32),
+):
+    """Selected statement concepts by CIK (mirror of symbol route)."""
+    cik_key = _validate_cik(cik)
+    return _statements_doc(
+        cik_key, statement, _cik_identity_fields(cik_key)
+    )
+
+
+# --------------------------------------------------------------------------
+# Market / combined / universe / session
+# --------------------------------------------------------------------------
+
+
+def _universe_sources(provider):
+    """Distinct source URLs behind a universe audit; never raises."""
+    providers = providers_included(provider)
+    try:
+        with closing(_connect(readonly=True)) as db:
+            _register_massive(db)
+            massive = (
+                "" if _massive_authorized() else " AND NOT is_massive_source(source)"
+            )
+            sources = {
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT source FROM snapshots "
+                    "WHERE dataset IN ('directory','listings','facts')"
+                    + massive
+                )
+                if r[0]
+            }
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "batches" in tables:
+                sources |= {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT DISTINCT source FROM batches "
+                        "WHERE provider IN (%s)%s"
+                        % (",".join("?" * len(providers)), massive),
+                        providers,
+                    )
+                    if r[0]
+                }
+            return sorted(sources)
+    except (FileNotFoundError, sqlite3.Error):
+        return []
+
+
+@app.get("/v1/universe/{session}")
+def universe(
+    session: date,
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_sources: bool = False,
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    """Session universe for one pinned provider (required, no default).
+
+    provider=combined is explicit only; providers_included lists the
+    merged set and each row's providers_on_date shows who reported.
+    Incomplete partitions are rejected 409 by default; pass
+    include_incomplete=true for flagged rows. Rows carry
+    missing_reason and source_last_available (last price date).
+    """
+    if provider == "massive" and not _massive_authorized():
+        raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
+    try:
+        summary, rows = audit(session.isoformat(), provider, include_sources)
+    except LookupError:
+        raise HTTPException(503, "DIRECTORIES_MISSING")
+    if not isinstance(summary, dict) or not isinstance(rows, list):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    incomplete = summary.get("incomplete_partitions", [])
+    if "complete" in summary:
+        complete = bool(summary["complete"])
+    elif isinstance(incomplete, int):
+        complete = incomplete == 0
+    else:
+        complete = not incomplete
+    _reject_incomplete(complete, incomplete, include_incomplete)
+    index = _identity_index()
+    page = []
+    for row in rows[offset : offset + limit]:
+        if isinstance(row, dict):
+            row = dict(row)
+            symbol = row.get("symbol")
+            candidates = (
+                _candidate_instruments(symbol, index)
+                if isinstance(symbol, str)
+                else []
+            )
+            chosen, ambiguous = _choose_candidate(row, candidates)
+            row["cik"] = _norm_cik(row.get("cik")) or (chosen or {}).get("cik")
+            row["cik_missing_reason"] = (
+                None if row["cik"] else "issuer_cik_not_stated_by_source"
+            )
+            if not row.get("instrument_id"):
+                row["instrument_id"] = (chosen or {}).get("instrument_id")
+            row["instrument_id_missing_reason"] = (
+                None if row.get("instrument_id") else "exchange_mic_unknown"
+            )
+            row.update(market.identity_completeness(row))
+            if ambiguous:
+                row["identity_candidates"] = candidates
+            row.setdefault("source_last_available", row.get("last_price"))
+            if "missing_reason" not in row:
+                status = row.get("price_status")
+                row["missing_reason"] = (
+                    None
+                    if status == "observed"
+                    else "no_price_observed_for_session"
+                    if status == "missing"
+                    else "only_older_price_available"
+                    if status == "older_only"
+                    else None
+                )
+        page.append(row)
+    freshness = _market_freshness("prices", provider)
+    evidence = summary.get("evidence") if isinstance(summary.get("evidence"), dict) else {}
+    missing_prices = summary.get("missing_session_prices")
+    return {
+        "summary": summary,
+        "provider": provider,
+        "providers_included": providers_included(provider),
+        "provider_semantics": _provider_semantics(provider),
+        "include_incomplete": include_incomplete,
+        "total": len(rows),
+        "limit": limit,
+        "offset": offset,
+        "complete": complete,
+        "incomplete_partitions": incomplete,
+        "rows": page,
+        **_identity_summary(page, index),
+        **_envelope(
+            sources=_universe_sources(provider),
+            retrieved_at=freshness.get("last_success"),
+            freshness=freshness,
+            complete=complete,
+            incomplete_partitions=incomplete if isinstance(incomplete, list) else [],
+            completeness_reason=(
+                None if complete else "incomplete partitions; see summary"
+            ),
+            content_sha256=evidence.get("source_set_sha256")
+            or fingerprint(page),
+            hash_scope=(
+                "source set" if evidence.get("source_set_sha256") else "returned rows page"
+            ),
+            missing_reason=(
+                "missing_session_prices_reported_in_summary"
+                if isinstance(missing_prices, int) and missing_prices
+                else None
+            ),
+            source_last_available=session.isoformat(),
+            provider=provider,
+        ),
+        # Multiple inputs feed the audit, so sources is the list;
+        # per-input evidence receipts need include_sources=true.
+        "source_url_missing_reason": (
+            "multiple sources; see sources"
+            + (
+                " and summary.inputs receipts"
+                if include_sources
+                else "; pass include_sources=true for receipts"
+            )
+        ),
+    }
+
+
+def _check_period(start, end, max_days):
+    if start > end:
+        raise HTTPException(422, "INVALID_PERIOD")
+    if (end - start).days > max_days:
+        raise HTTPException(422, "DATE_RANGE_TOO_LARGE")
+
+
+def _symbol_market_identity(symbol, index):
+    """Hint candidate for a symbol market read, or 409 if ambiguous.
+
+    An unknown symbol is not blocked: stored observations for a
+    delisted/unknown symbol are served flagged identity-incomplete.
+    A symbol stored data maps to several instruments is 409 with
+    candidates, never a silent pick.
+    """
+    candidates = _candidate_instruments(symbol, index)
+    if len(candidates) > 1:
+        raise _ambiguous_error(symbol, candidates)
+    return candidates[0] if candidates else None
+
+
+def _market_response(
+    symbol,
+    kind,
+    provider,
+    include_incomplete,
+    start,
+    end,
+    limit,
+    offset,
+    hint=None,
+    index=None,
+):
+    """Shared symbol/CIK market read: pinning + incomplete semantics."""
+    end = end or date.today()
+    start = start or (end - timedelta(days=MARKET_MAX_DAYS))
+    _check_period(start, end, MARKET_MAX_DAYS)
+    if provider == "massive" and not _massive_authorized():
+        raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
+    tables = ["observations", "batches"]
+    if provider in ("archive", "combined"):
+        tables.append("rejects")
+    _require_tables(tables)
+    rows, total, meta = _observations(
+        symbol.upper(), kind, start.isoformat(), end.isoformat(), provider, limit, offset
+    )
+    _reject_incomplete(
+        meta["complete"], meta["incomplete_partitions"], include_incomplete
+    )
+    if not total:
+        # No observations for the pinned provider in range.
+        raise HTTPException(404, "NO_OBSERVATIONS")
+    with closing(_connect(readonly=True)) as db:
+        quarantined = (
+            [
+                r[0]
+                for r in db.execute(
+                    "SELECT day FROM rejects WHERE provider='archive' AND kind=? AND substr(partition,1,length(partition)-5)=? AND day BETWEEN ? AND ?",
+                    (kind, symbol.upper(), start.isoformat(), end.isoformat()),
+                )
+            ]
+            if provider in ("archive", "combined")
+            else []
+        )
+    if rows and offset + len(rows) >= total:
+        last = rows[-1].get("date") if isinstance(rows[-1], dict) else None
+    else:
+        tail, _, _ = _observations(
+            symbol.upper(), kind, start.isoformat(), end.isoformat(), provider, 1, total - 1
+        )
+        last = tail[0].get("date") if tail and isinstance(tail[0], dict) else None
+    index = index or _identity_index()
+    if kind == "prices":
+        rows = _enrich_price_rows(rows, index, hint=hint)
+    else:
+        rows = _enrich_action_rows(rows, index, hint=hint)
+    providers, attributions = _attribution(rows)
+    sources = _row_sources(rows)
+    freshness = _market_freshness(kind, provider)
+    missing_reason = None
+    if quarantined:
+        missing_reason = "quarantined_invalid_rows_excluded"
+    elif not rows:
+        missing_reason = "offset_beyond_total"
+    return {
+        "provider": provider,
+        "providers_included": meta["providers_included"],
+        "provider_semantics": _provider_semantics(provider),
+        "include_incomplete": include_incomplete,
+        "providers": providers,
+        "attributions": attributions,
+        "attribution": "; ".join(attributions) if attributions else provider,
+        "symbol": symbol.upper(),
+        "kind": kind,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "complete": meta["complete"],
+        "incomplete_partitions": meta["incomplete_partitions"],
+        "last_observation": last,
+        "as_of": end,
+        "quarantined_dates": quarantined,
+        "data": rows,
+        **_identity_fields(hint, symbol),
+        **_identity_summary(rows, index),
+        **_envelope(
+            source_url=sources[0] if len(sources) == 1 else None,
+            sources=sources,
+            retrieved_at=_max_stamp(rows) or freshness.get("last_success"),
+            freshness=freshness,
+            complete=meta["complete"],
+            incomplete_partitions=meta["incomplete_partitions"],
+            completeness_reason=(
+                None
+                if meta["complete"]
+                else "incomplete partitions included by explicit opt-in"
+            ),
+            content_sha256=fingerprint(rows),
+            hash_scope="returned rows page",
+            missing_reason=missing_reason,
+            source_last_available=last,
+            provider=provider,
+        ),
+    }
+
+
+@app.get("/v1/stocks/{symbol}/market/{kind}")
+def market_data(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    kind: Literal["prices", "actions"] = PathParam(...),
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    start: date | None = None,
+    end: date | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Market rows for one pinned provider (required, no default).
+
+    BREAKING: provider used to default to archive; omitting it is
+    now 422. provider=combined merges providers_included explicitly,
+    each row labelled with its own provider. Incomplete partitions
+    are rejected 409 INCOMPLETE_PARTITIONS by default (previously
+    served flagged); include_incomplete=true opts into flagged
+    rows. Price rows are identity-joined from directory/listings:
+    currency, exchange_mic, instrument_id, share_class (null plus
+    reason when unstated) and cik where stored data supports them;
+    unenrichable rows carry identity_complete=false with
+    identity_missing_reason and are never relabelled. An ambiguous
+    symbol/share class is 409 AMBIGUOUS_SYMBOL with candidates.
+    The response includes the resolved CIK + instrument_id.
+    usage_scope/display_rights/valuation_eligible and the
+    no-live-use boundary are on every response.
+    """
+    index = _identity_index()
+    hint = _symbol_market_identity(symbol, index)
+    return _market_response(
+        symbol,
+        kind,
+        provider,
+        include_incomplete,
+        start,
+        end,
+        limit,
+        offset,
+        hint=hint,
+        index=index,
+    )
+
+
+@app.get("/v1/stocks/{symbol}/corporate-actions")
+def symbol_corporate_actions(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    start: date | None = None,
+    end: date | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Corporate actions by symbol (alias of market/actions).
+
+    Same provider pinning, incomplete-partition 409 semantics,
+    identity join and provenance envelope as the market route.
+    Ambiguous symbol/share class is 409 with candidates.
+    """
+    index = _identity_index()
+    hint = _symbol_market_identity(symbol, index)
+    return _market_response(
+        symbol,
+        "actions",
+        provider,
+        include_incomplete,
+        start,
+        end,
+        limit,
+        offset,
+        hint=hint,
+        index=index,
+    )
+
+
+@app.get("/v1/evidence/{digest}")
+def evidence(digest: str = PathParam(..., min_length=1, max_length=128)):
+    """Source receipt: source_url/sources, retrieved_at, hash, licence."""
+    _require_tables()
+    result = receipt(digest)  # rights-checked in core, both branches
+    if isinstance(result, dict):
+        _check_source_rights(result.get("source"))
+        result.setdefault(
+            "freshness",
+            _freshness_block(
+                result.get("dataset") or "evidence",
+                result.get("first_stored_at"),
+            ),
+        )
+        result["stale"] = result["freshness"].get("stale")
+    return result
+
+
+@app.get("/v1/issuers/{symbol}/evidence/{concept}")
+def fact_evidence(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    concept: str = PathParam(..., min_length=1, max_length=128),
+    taxonomy: str = Query("us-gaap", max_length=64),
+    unit: str = Query("USD", max_length=32),
+):
+    index = _identity_index()
+    candidate = _resolve_symbol(symbol, index)
+    doc = _read("facts", candidate["cik"])
+    try:
+        result = sec_facts(doc, taxonomy, concept, unit)
+        result["freshness"] = _freshness_block("facts", doc.get("stored_at"))
+        result["stale"] = result["freshness"].get("stale")
+        result.update(_identity_fields(candidate))
+        result["identity_provenance"] = index["provenance"]
+        return result
+    except HTTPException:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+
+
+@app.get("/v1/stocks/{symbol}/combined/{kind}")
+def combine(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    kind: Literal["prices", "actions"] = PathParam(...),
+    start: date = Query(...),
+    end: date = Query(...),
+    provider: Literal["combined"] | None = Query(
+        None,
+        description="Optional pin; this route is combined by name and "
+        "only accepts provider=combined.",
+    ),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Explicit combined read, grouped for cross-provider comparison.
+
+    The route name is the explicit combined opt-in (provider may
+    also be pinned to combined; any other value is 422).
+    providers_included lists the merged set; every observation
+    keeps its own provider. Incomplete partitions are rejected 409
+    by default; include_incomplete=true returns flagged groups.
+    """
+    _check_period(start, end, COMBINE_MAX_DAYS)
+    index = _identity_index()
+    hint = _symbol_market_identity(symbol, index)
+    _require_tables(("observations", "batches"))
+    # Groups are paginated after reconcile, inside the capped range.
+    rows, total, meta = _observations(
+        symbol.upper(), kind, start.isoformat(), end.isoformat(), "combined", 100000, 0
+    )
+    complete = bool(meta["complete"] and total <= len(rows))
+    _reject_incomplete(complete, meta["incomplete_partitions"], include_incomplete)
+    if kind == "prices":
+        rows = _enrich_price_rows(rows, index, hint=hint)
+    else:
+        rows = _enrich_action_rows(rows, index, hint=hint)
+    try:
+        groups = reconcile(rows)
+    except ValueError:
+        raise HTTPException(503, "RECONCILE_FAILED")
+    page = groups[offset : offset + limit]
+    page_obs = [obs for group in page for obs in group.get("observations", [])]
+    providers, attributions = _attribution(page_obs)
+    sources = _row_sources(page_obs)
+    freshness = _market_freshness(kind, "combined")
+    last = max(
+        (g["date"] for g in groups if isinstance(g.get("date"), str)),
+        default=None,
+    )
+    return {
+        "status": "observed" if groups else "unavailable",
+        "reason": None if groups else "no observations for requested interval",
+        "provider": "combined",
+        "providers_included": meta["providers_included"],
+        "provider_semantics": _provider_semantics("combined"),
+        "include_incomplete": include_incomplete,
+        "symbol": symbol.upper(),
+        "kind": kind,
+        "group_count": len(groups),
+        "total": len(groups),
+        "limit": limit,
+        "offset": offset,
+        "complete": complete,
+        "incomplete_partitions": meta["incomplete_partitions"],
+        "providers": providers,
+        "attributions": attributions,
+        "attribution": "; ".join(attributions) if attributions else ATTR,
+        "rule": "compare-v1, group by day and type, compare reported close or action value without conversion",
+        "groups": page,
+        **_identity_fields(hint, symbol),
+        **_identity_summary(page_obs, index),
+        **_envelope(
+            source_url=sources[0] if len(sources) == 1 else None,
+            sources=sources,
+            retrieved_at=_max_stamp(page_obs) or freshness.get("last_success"),
+            freshness=freshness,
+            complete=complete,
+            incomplete_partitions=meta["incomplete_partitions"],
+            completeness_reason=(
+                None
+                if complete
+                else "incomplete partitions included by explicit opt-in"
+            ),
+            content_sha256=fingerprint(page),
+            hash_scope="returned groups page",
+            missing_reason=(
+                None if groups else "no_observations_for_requested_interval"
+            ),
+            source_last_available=last,
+            provider="combined",
+        ),
+    }
+
+
+@app.get("/v1/session/{session}/{kind}")
+def session_rows(
+    session: date,
+    kind: Literal["prices", "dividends", "splits"] = PathParam(...),
+    provider: Literal["dolt"] | None = Query(
+        None,
+        description="Optional pin; this route serves the dolt "
+        "partition only and accepts provider=dolt.",
+    ),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    """One verified DoltHub partition, read-only, no DDL.
+
+    Single-source by construction (provider_id=dolt; no provider is
+    chosen among alternatives). Incomplete partitions are rejected
+    409 by default; include_incomplete=true returns flagged rows.
+
+    Verification per request: the batch digest is checked against the
+    raw bytes (versions table first, batches.raw as fallback), the
+    partition must have a verified_batches row bound to that digest
+    (checked per partition, not across every batch), and each returned
+    payload must parse with symbol/day matching its observation row and
+    this partition. The normalized checksum over the full partition
+    payload set is not recomputed per request (that would defeat
+    pagination); it is bound at certification time and invalidated by
+    triggers on any observation/batch change, so a stale checksum
+    cannot survive a write.
+    """
+    day = session.isoformat()
+    part = day if kind == "prices" else day[:7]
+    sha = getattr(provenance, "sha", None) or (
+        lambda raw: hashlib.sha256(raw).hexdigest()
+    )
+    with closing(_connect(readonly=True)) as db:
+        complete = True
+        incomplete = []
+        check = getattr(provenance, "check_partitions", None)
+        if callable(check):
+            result = check(db, [("dolt", kind, part)])
+            if result is False:
+                raise HTTPException(503, "EVIDENCE_MISMATCH")
+            if isinstance(result, dict):
+                entry = result.get(("dolt", kind, part))
+                if isinstance(entry, dict):
+                    if entry.get("exists") and not (
+                        entry.get("verified") and entry.get("digest_match")
+                    ):
+                        raise HTTPException(503, "EVIDENCE_MISMATCH")
+                    complete = bool(entry.get("complete", True))
+                    if not complete:
+                        incomplete = [
+                            {
+                                "provider": "dolt",
+                                "kind": kind,
+                                "partition": part,
+                                "rejected": entry.get("rejected", 0),
+                            }
+                        ]
+                elif "complete" in result:
+                    complete = bool(result["complete"])
+                    incomplete = result.get("incomplete_partitions") or []
+        batch = db.execute(
+            """SELECT b.digest, COALESCE(v.raw, b.raw), COALESCE(v.source, b.source),
+                      vb.normalized, vb.n, b.observed
+               FROM batches b
+               LEFT JOIN verified_batches vb USING(provider,kind,partition)
+               LEFT JOIN versions v ON v.digest = b.digest
+               WHERE b.provider='dolt' AND b.kind=? AND b.partition=?""",
+            (kind, part),
+        ).fetchone()
+        if not batch:
+            raise HTTPException(404, "NO_PARTITION")
+        _reject_incomplete(complete, incomplete, include_incomplete)
+        digest, raw, source, normalized, n, observed = batch
+        if normalized is None or n is None:
+            raise HTTPException(503, "PARTITION_NOT_VERIFIED")
+        if raw is None or sha(raw) != digest:
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        count = db.execute(
+            "SELECT count(*) FROM observations WHERE provider='dolt' AND kind=? AND partition=?",
+            (kind, part),
+        ).fetchone()[0]
+        if count != n:
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        page = db.execute(
+            """SELECT o.payload, COALESCE(v.source, b.source), b.digest, b.observed,
+                      o.provider, o.partition, o.kind, o.symbol, o.day
+               FROM observations o
+               JOIN batches b USING(provider,kind,partition)
+               LEFT JOIN versions v ON v.digest = b.digest
+               WHERE o.provider='dolt' AND o.kind=? AND o.partition=?
+               ORDER BY o.day,o.symbol,o.payload LIMIT ? OFFSET ?""",
+            (kind, part, limit, offset),
+        ).fetchall()
+        records = []
+        for row in page:
+            try:
+                record = provenance.market_record(row[:7])
+            except (ValueError, KeyError, TypeError):
+                raise HTTPException(503, "EVIDENCE_MISMATCH")
+            in_partition = row[8] == day if kind == "prices" else row[8][:7] == part
+            if (
+                record.get("symbol") != row[7]
+                or record.get("date") != row[8]
+                or not in_partition
+            ):
+                raise HTTPException(503, "EVIDENCE_MISMATCH")
+            records.append(record)
+        index = _identity_index()
+        if kind == "prices":
+            records = _enrich_price_rows(records, index)
+        else:
+            records = _enrich_action_rows(records, index)
+        return {
+            "provider": "DoltHub post-no-preference/stocks",
+            "provider_id": "dolt",
+            "providers_included": ["dolt"],
+            "provider_semantics": _provider_semantics("dolt"),
+            "include_incomplete": include_incomplete,
+            "period": part,
+            "scope": "day" if kind == "prices" else "calendar month snapshot",
+            "total": n,
+            "limit": limit,
+            "offset": offset,
+            "complete": complete,
+            "incomplete_partitions": incomplete,
+            "receipt": "/v1/evidence/" + digest,
+            "normalized_sha256": normalized,
+            "verification": (
+                "batch digest checked against raw bytes; per-partition "
+                "verified_batches binding; page payloads parsed and matched "
+                "to symbol/day/partition; full normalized checksum bound at "
+                "certification and trigger-invalidated on write"
+            ),
+            "data": records,
+            **_identity_summary(records, index),
+            **_envelope(
+                source_url=source,
+                retrieved_at=observed,
+                freshness=_freshness_block(kind, observed),
+                complete=complete,
+                incomplete_partitions=incomplete,
+                completeness_reason=(
+                    None
+                    if complete
+                    else "incomplete partition included by explicit opt-in"
+                ),
+                content_sha256=digest,
+                hash_scope="source batch raw bytes",
+                missing_reason=None if records else "offset_beyond_total",
+                source_last_available=part,
+                provider="dolt",
+            ),
+        }
+
+
+@app.get("/v1/universe/{session}/gaps")
+def session_gaps(
+    session: date,
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    from us_equity_data_api.collectors.gaps import investigate
+
+    try:
+        report = investigate(session)
+    except LookupError:
+        raise HTTPException(503, "DIRECTORIES_MISSING")
+    if not isinstance(report, dict) or not isinstance(report.get("data"), list):
+        raise HTTPException(503, "EVIDENCE_MISMATCH")
+    report.setdefault("total", len(report["data"]))
+    page = []
+    for row in report["data"][offset : offset + limit]:
+        if isinstance(row, dict):
+            row = dict(row)
+            row.setdefault(
+                "missing_reason", "no_price_observed_for_session"
+            )
+            row.setdefault("source_last_available", None)
+            row.setdefault(
+                "source_last_available_missing_reason",
+                "no_price_observed_for_session",
+            )
+        page.append(row)
+    report["data"] = page
+    report["limit"] = limit
+    report["offset"] = offset
+    unpriced = report.get("unpriced")
+    for field, value in _envelope(
+        source_url=report.get("activity_source"),
+        retrieved_at=None,
+        freshness=_unknown_freshness(
+            "gap report does not carry a retrieval time; see "
+            "activity receipt for source provenance"
+        ),
+        complete=(unpriced == 0) if isinstance(unpriced, int) else None,
+        completeness_reason=(
+            None
+            if unpriced == 0
+            else "unpriced listings reported; no price is inferred"
+        ),
+        content_sha256=report.get("activity_digest")
+        or report.get("result_sha256"),
+        hash_scope="activity source snapshot",
+        missing_reason=(
+            "no_price_observed_for_session"
+            if isinstance(unpriced, int) and unpriced
+            else None
+        ),
+        source_last_available=report.get("session"),
+    ).items():
+        report.setdefault(field, value)
+    return report
+
+
+# --------------------------------------------------------------------------
+# CIK-first contract, directory, company bundle
+# --------------------------------------------------------------------------
+
+CIK_PARAM = PathParam(
+    ..., pattern=r"^[0-9]{1,10}$", description="SEC CIK, 1-10 digits"
+)
+
+
+@app.get("/v1/companies/{cik}/profile")
+def company_profile(cik: str = CIK_PARAM):
+    """Issuer profile by CIK (mirror of /v1/issuers/{symbol}).
+
+    404 NOT_INGESTED means no submissions snapshot is stored for
+    this CIK; it does not assert the company does not exist.
+    """
+    cik_key = _validate_cik(cik)
+    return _profile_doc(cik_key, _cik_identity_fields(cik_key))
+
+
+@app.get("/v1/companies/{cik}/facts")
+def company_facts(
+    cik: str = CIK_PARAM,
+    concept: str | None = Query(None, max_length=128),
+    taxonomy: str = Query("us-gaap", max_length=64),
+):
+    """Company facts by CIK (mirror of /v1/issuers/{symbol}/facts)."""
+    cik_key = _validate_cik(cik)
+    return _facts_doc(
+        cik_key, concept, taxonomy, _cik_identity_fields(cik_key)
+    )
+
+
+@app.get("/v1/companies/{cik}/submissions")
+def company_submissions(cik: str = CIK_PARAM):
+    """Submissions document by CIK (mirror of symbol route)."""
+    cik_key = _validate_cik(cik)
+    return _submissions_doc(cik_key, _cik_identity_fields(cik_key))
+
+
+def _select_cik_instrument(cik_key, symbol, instrument_id, index):
+    """One instrument for a CIK market read, or honest 404/409/422.
+
+    A CIK with several tickers/instruments (share classes, dual
+    listings) requires an explicit symbol or instrument_id
+    selector; prices of different instruments are never merged or
+    silently picked.
+    """
+    if "directory:US" in index["missing"]:
+        raise HTTPException(
+            404,
+            {"code": "NOT_INGESTED", "dataset": "directory", "identity": "US"},
+        )
+    tickers, candidates = _cik_candidates(cik_key, index)
+    if not tickers:
+        raise HTTPException(
+            404,
+            {
+                "code": "UNKNOWN_CIK",
+                "cik": cik_key,
+                "candidates": [],
+                "missing_reason": "cik_not_in_directory",
+            },
+        )
+    selected = candidates
+    if symbol:
+        selected = [
+            c for c in selected if c["symbol"] == symbol.strip().upper()
+        ]
+        if not selected:
+            raise HTTPException(
+                422,
+                {
+                    "code": "SYMBOL_NOT_FOR_CIK",
+                    "cik": cik_key,
+                    "symbol": symbol.strip().upper(),
+                    "candidates": candidates,
+                },
+            )
+    if instrument_id:
+        selected = [
+            c for c in selected if c.get("instrument_id") == instrument_id
+        ]
+        if not selected:
+            raise HTTPException(
+                422,
+                {
+                    "code": "INSTRUMENT_NOT_FOR_CIK",
+                    "cik": cik_key,
+                    "instrument_id": instrument_id,
+                    "candidates": candidates,
+                },
+            )
+    if len(selected) != 1:
+        raise HTTPException(
+            409,
+            {
+                "code": "AMBIGUOUS_INSTRUMENT",
+                "message": (
+                    "CIK maps to more than one instrument; select "
+                    "one explicitly, none was picked silently"
+                ),
+                "cik": cik_key,
+                "candidates": selected,
+                "hint": "retry with ?symbol= or ?instrument_id=",
+            },
+        )
+    return selected[0]
+
+
+@app.get("/v1/companies/{cik}/prices")
+def company_prices(
+    cik: str = CIK_PARAM,
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    symbol: str | None = Query(
+        None,
+        max_length=32,
+        description="Instrument selector when the CIK has several tickers",
+    ),
+    instrument_id: str | None = Query(
+        None,
+        max_length=128,
+        description="Instrument selector when the CIK has several instruments",
+    ),
+    start: date | None = None,
+    end: date | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Prices by CIK; provider pinning + incomplete 409 preserved.
+
+    Mirrors /v1/stocks/{symbol}/market/prices. Several instruments
+    for the CIK without a symbol/instrument_id selector is 409
+    AMBIGUOUS_INSTRUMENT with candidates. Rows carry the identity
+    join (currency/exchange_mic/instrument_id/share_class/cik) and
+    identity_complete flags; provenance/freshness envelope included.
+    """
+    cik_key = _validate_cik(cik)
+    index = _identity_index()
+    hint = _select_cik_instrument(cik_key, symbol, instrument_id, index)
+    return _market_response(
+        hint["symbol"],
+        "prices",
+        provider,
+        include_incomplete,
+        start,
+        end,
+        limit,
+        offset,
+        hint=hint,
+        index=index,
+    )
+
+
+@app.get("/v1/companies/{cik}/corporate-actions")
+def company_corporate_actions(
+    cik: str = CIK_PARAM,
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
+    symbol: str | None = Query(
+        None,
+        max_length=32,
+        description="Instrument selector when the CIK has several tickers",
+    ),
+    instrument_id: str | None = Query(
+        None,
+        max_length=128,
+        description="Instrument selector when the CIK has several instruments",
+    ),
+    start: date | None = None,
+    end: date | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+):
+    """Corporate actions by CIK/instrument with provenance.
+
+    Mirrors the symbol market/actions read: provider pinning is
+    required, incomplete partitions are 409 by default, several
+    instruments without a selector is 409 with candidates.
+    """
+    cik_key = _validate_cik(cik)
+    index = _identity_index()
+    hint = _select_cik_instrument(cik_key, symbol, instrument_id, index)
+    return _market_response(
+        hint["symbol"],
+        "actions",
+        provider,
+        include_incomplete,
+        start,
+        end,
+        limit,
+        offset,
+        hint=hint,
+        index=index,
+    )
+
+
+@app.get("/v1/companies")
+@app.get("/v1/directory")
+def companies_directory(
+    q: str = Query("", max_length=100),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Paginated company directory grouped by CIK.
+
+    Each company: cik, name, tickers with exchange/exchange_mic,
+    currency, share_class, instrument_id and identity completeness
+    flags, plus company-level completeness. Bounded pagination
+    (limit 1..500) with total. Provenance/freshness envelope from
+    the directory+listings snapshots.
+    """
+    index = _identity_index()
+    if "directory:US" in index["missing"]:
+        raise HTTPException(
+            404,
+            {"code": "NOT_INGESTED", "dataset": "directory", "identity": "US"},
+        )
+    needle = q.strip().upper()
+    matching = []
+    for cik_key in sorted(index["by_cik"], key=lambda c: int(c)):
+        rows = index["by_cik"][cik_key]
+        names = sorted({r["name"] for r in rows if r.get("name")})
+        tickers = sorted({r["ticker"] for r in rows})
+        if needle and not (
+            needle in cik_key
+            or any(needle in ticker for ticker in tickers)
+            or any(needle in name.upper() for name in names)
+        ):
+            continue
+        matching.append(cik_key)
+    total = len(matching)
+    companies = []
+    for cik_key in matching[offset : offset + limit]:
+        rows = index["by_cik"][cik_key]
+        names = sorted({r["name"] for r in rows if r.get("name")})
+        tickers = sorted({r["ticker"] for r in rows})
+        _, candidates = _cik_candidates(cik_key, index)
+        identity_complete = bool(candidates) and all(
+            c["identity_complete"] for c in candidates
+        )
+        missing_fields = sorted(
+            {
+                field
+                for c in candidates
+                for field in c["identity_missing_fields"]
+            }
+        )
+        companies.append(
+            {
+                "cik": cik_key,
+                "name": names[0] if len(names) == 1 else None,
+                "names": names,
+                "name_missing_reason": (
+                    None
+                    if len(names) == 1
+                    else "multiple_or_no_names_in_directory"
+                ),
+                "tickers": candidates,
+                "ticker_symbols": tickers,
+                "exchanges": sorted(
+                    {c["exchange"] for c in candidates if c.get("exchange")}
+                ),
+                "exchange_mics": sorted(
+                    {
+                        c["exchange_mic"]
+                        for c in candidates
+                        if c.get("exchange_mic")
+                    }
+                ),
+                "currencies": sorted(
+                    {c["currency"] for c in candidates if c.get("currency")}
+                ),
+                "identity_complete": identity_complete,
+                "incomplete_for_valuation": not identity_complete,
+                "identity_missing_fields": missing_fields,
+                "missing_reason": (
+                    None
+                    if identity_complete
+                    else "identity_incomplete:" + ",".join(missing_fields)
+                ),
+                "completeness": completeness_fields(
+                    identity_complete,
+                    reason=(
+                        None
+                        if identity_complete
+                        else "identity fields missing: "
+                        + ",".join(missing_fields)
+                    ),
+                ),
+            }
+        )
+    page = companies
+    provenance_block = index["provenance"]
+    freshness = _freshness_block("directory", provenance_block["retrieved_at"])
+    return {
+        "data": page,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "missing_reason": (
+            None if total else "no_companies_matching_query"
+        ),
+        **_envelope(
+            sources=provenance_block["sources"],
+            retrieved_at=provenance_block["retrieved_at"],
+            freshness=freshness,
+            complete=None,
+            completeness_reason=(
+                "directory coverage completeness not asserted; "
+                "per-company identity completeness included"
+            ),
+            content_sha256=fingerprint(page),
+            hash_scope="returned companies page",
+            missing_reason=(
+                None if total else "no_companies_matching_query"
+            ),
+            source_last_available=provenance_block["retrieved_at"],
+        ),
+        "identity_provenance": provenance_block,
+    }
+
+
+def _bundle_section(
+    data,
+    *,
+    complete,
+    completeness_reason=None,
+    sources=None,
+    retrieved_at=None,
+    freshness=None,
+    content_sha256=None,
+    missing_reason=None,
+    source_last_available=None,
+):
+    sources = sorted({s for s in (sources or []) if s})
+    freshness = freshness or _unknown_freshness("not_recorded")
+    return {
+        "data": data,
+        "completeness": completeness_fields(
+            complete, reason=completeness_reason
+        ),
+        "freshness": freshness,
+        "stale": freshness.get("stale"),
+        "provenance": {
+            "source_url": sources[0] if len(sources) == 1 else None,
+            "sources": sources,
+            "retrieved_at": retrieved_at,
+            "retrieved_at_missing_reason": (
+                None if retrieved_at else "retrieval_time_not_recorded"
+            ),
+            "content_sha256": content_sha256 or fingerprint(data),
+            "missing_reason": missing_reason,
+            "source_last_available": source_last_available,
+            **licence_fields(sources[0] if sources else None),
+        },
+        "missing_reason": missing_reason,
+        "source_last_available": source_last_available,
+    }
+
+
+def _missing_section(reason, data=None):
+    return _bundle_section(
+        data,
+        complete=False,
+        completeness_reason=reason,
+        missing_reason=reason,
+    )
+
+
+def _doc_section(doc, data, kind, key, complete, reason=None, missing=None):
+    return _bundle_section(
+        data,
+        complete=complete,
+        completeness_reason=reason,
+        sources=[doc.get("source")] if doc.get("source") else [],
+        retrieved_at=doc.get("retrieved_at") or doc.get("stored_at"),
+        freshness=_freshness_block(
+            kind, doc.get("stored_at"), _job_status(kind, key)
+        ),
+        content_sha256=doc.get("source_sha256"),
+        missing_reason=missing,
+        source_last_available=doc.get("stored_at"),
+    )
+
+
+def _try_read(kind, key):
+    try:
+        return _read(kind, key)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+
+
+def _facts_summary(doc):
+    data = doc.get("data") if isinstance(doc, dict) else None
+    facts_map = data.get("facts") if isinstance(data, dict) else None
+    if not isinstance(facts_map, dict):
+        facts_map = {}
+    taxonomies = {}
+    total_values = 0
+    latest_filed = None
+    latest_end = None
+    for taxonomy, concepts in sorted(facts_map.items()):
+        if not isinstance(concepts, dict):
+            continue
+        values = 0
+        units = set()
+        for concept in concepts.values():
+            if not isinstance(concept, dict):
+                continue
+            for unit, rows in (concept.get("units") or {}).items():
+                units.add(unit)
+                if isinstance(rows, list):
+                    values += len(rows)
+                    for row in rows:
+                        if isinstance(row, dict):
+                            filed = row.get("filed")
+                            end = row.get("end")
+                            if isinstance(filed, str) and (
+                                latest_filed is None or filed > latest_filed
+                            ):
+                                latest_filed = filed
+                            if isinstance(end, str) and (
+                                latest_end is None or end > latest_end
+                            ):
+                                latest_end = end
+        taxonomies[taxonomy] = {
+            "concept_count": len(concepts),
+            "value_count": values,
+            "units": sorted(units),
+        }
+        total_values += values
+    us_gaap = facts_map.get("us-gaap") or {}
+    statements = {}
+    for name, concepts in STATEMENT_CONCEPTS.items():
+        present = [c for c in concepts if c in us_gaap]
+        statements[name] = {
+            "concepts_present": present,
+            "concepts_missing": [c for c in concepts if c not in us_gaap],
+            "complete": len(present) == len(concepts),
+        }
+    return {
+        "entity_name": data.get("entityName") if isinstance(data, dict) else None,
+        "taxonomies": taxonomies,
+        "total_value_count": total_values,
+        "latest_filed": latest_filed,
+        "latest_period_end": latest_end,
+        "statements": statements,
+    }
+
+
+def _bundle_market_summary(tickers, kind, provider):
+    """Per-symbol/per-provider summary; providers never merged."""
+    if not tickers:
+        return _missing_section(
+            "no_ticker_in_directory_for_cik",
+            data={"by_symbol_provider": [], "provider": provider},
+        )
+    if provider == "massive" and not _massive_authorized():
+        raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
+    kinds = ("prices",) if kind == "prices" else ("splits", "dividends", "actions")
+    try:
+        db = _connect(readonly=True)
+    except (FileNotFoundError, sqlite3.Error):
+        return _missing_section(
+            "market_tables_not_ingested",
+            data={"by_symbol_provider": [], "provider": provider},
+        )
+    with closing(db):
+        tables = {
+            r[0]
+            for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if not {"observations", "batches"} <= tables:
+            return _missing_section(
+                "market_tables_not_ingested",
+                data={"by_symbol_provider": [], "provider": provider},
+            )
+        _register_massive(db)
+        where = [
+            "o.symbol IN (%s)" % ",".join("?" * len(tickers)),
+            "o.kind IN (%s)" % ",".join("?" * len(kinds)),
+        ]
+        params = [*tickers, *kinds]
+        if provider:
+            names = providers_included(provider)
+            where.append(
+                "o.provider IN (%s)" % ",".join("?" * len(names))
+            )
+            params.extend(names)
+        elif not _massive_authorized():
+            where.append("o.provider != 'massive'")
+            where.append("NOT is_massive_source(b.source)")
+        clause = " AND ".join(where)
+        entries = []
+        sources = set()
+        retrieved = []
+        for symbol, prov, obs_kind, count, first, last, observed in db.execute(
+            f"""SELECT o.symbol,o.provider,o.kind,count(*),min(o.day),
+                       max(o.day),max(b.observed)
+                FROM observations o JOIN batches b
+                USING(provider,kind,partition)
+                WHERE {clause}
+                GROUP BY o.symbol,o.provider,o.kind
+                ORDER BY o.symbol,o.provider,o.kind""",
+            params,
+        ):
+            entry_sources = sorted(
+                {
+                    r[0]
+                    for r in db.execute(
+                        f"""SELECT DISTINCT b.source FROM observations o
+                            JOIN batches b USING(provider,kind,partition)
+                            WHERE {clause} AND o.symbol=? AND o.provider=?
+                            AND o.kind=?""",
+                        (*params, symbol, prov, obs_kind),
+                    )
+                    if r[0]
+                }
+            )
+            sources.update(entry_sources)
+            if observed:
+                retrieved.append(observed)
+            entry = {
+                "symbol": symbol,
+                "provider": prov,
+                "kind": obs_kind,
+                "count": count,
+                "first_date": first,
+                "last_date": last,
+                "source_last_available": last,
+                "source_last_available_date": last,
+                "retrieved_at": observed,
+                "sources": entry_sources,
+                "missing_reason": None,
+            }
+            if kind == "prices":
+                entry.update(market.price_freshness(last))
+            entries.append(entry)
+        partition_keys = sorted(
+            {
+                tuple(r)
+                for r in db.execute(
+                    f"""SELECT DISTINCT o.provider,o.kind,o.partition
+                        FROM observations o JOIN batches b
+                        USING(provider,kind,partition) WHERE {clause}""",
+                    params,
+                )
+            }
+        )
+        incomplete = []
+        unverified = []
+        check = getattr(provenance, "check_partitions", None)
+        if callable(check) and partition_keys:
+            status = check(db, partition_keys)
+            for key in partition_keys:
+                entry = status.get(key) or {}
+                if not (
+                    entry.get("exists")
+                    and entry.get("verified")
+                    and entry.get("digest_match")
+                ):
+                    unverified.append(
+                        {"provider": key[0], "kind": key[1], "partition": key[2]}
+                    )
+                elif not entry.get("complete", True):
+                    incomplete.append(
+                        {
+                            "provider": key[0],
+                            "kind": key[1],
+                            "partition": key[2],
+                            "rejected": entry.get("rejected", 0),
+                        }
+                    )
+    last_date = max(
+        (e["last_date"] for e in entries if e["last_date"]), default=None
+    )
+    missing_reason = None
+    if not entries:
+        missing_reason = (
+            "no_price_observations_for_tickers"
+            if kind == "prices"
+            else "no_corporate_action_observations_for_tickers"
+        )
+    elif unverified:
+        missing_reason = "unverified_partitions_present"
+    elif incomplete:
+        missing_reason = "incomplete_partitions_present"
+    freshness = _market_freshness(kind, provider or "combined")
+    return _bundle_section(
+        {
+            "provider": provider,
+            "provider_semantics": (
+                _provider_semantics(provider)
+                if provider
+                else "no provider pinned: summaries are listed per "
+                "symbol and provider separately, never merged"
+            ),
+            "providers_included": (
+                providers_included(provider)
+                if provider
+                else sorted({e["provider"] for e in entries})
+            ),
+            "by_symbol_provider": entries,
+            "incomplete_partitions": incomplete,
+            "unverified_partitions": unverified,
+            "source_last_available_date": last_date,
+            "stale": (
+                market.price_freshness(last_date)["stale"]
+                if kind == "prices"
+                else freshness.get("stale")
+            ),
+        },
+        complete=bool(entries) and not incomplete and not unverified,
+        completeness_reason=missing_reason,
+        sources=sorted(sources),
+        retrieved_at=max(retrieved) if retrieved else None,
+        freshness=freshness,
+        missing_reason=missing_reason,
+        source_last_available=last_date,
+    )
+
+
+def _macro_references():
+    """Treasury/BLS/Fed references from stored snapshots only."""
+    references = []
+    sources = []
+    retrieved = []
+    stored = {}
+    try:
+        with closing(_connect(readonly=True)) as db:
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "snapshots" in tables:
+                for dataset, identity, source, fetched in db.execute(
+                    "SELECT dataset,identity,source,fetched FROM snapshots "
+                    "WHERE dataset IN ('treasury','macro','news') "
+                    "ORDER BY dataset,identity"
+                ):
+                    stored.setdefault(dataset, []).append(
+                        (identity, source, fetched)
+                    )
+    except (FileNotFoundError, sqlite3.Error):
+        stored = {}
+
+    treasury_years = stored.get("treasury") or []
+    if treasury_years:
+        for year, source, fetched in treasury_years:
+            doc = _try_read("treasury", year)
+            rows = doc.get("data") if doc else None
+            tenors = []
+            last_date = None
+            if isinstance(rows, list) and rows:
+                last = rows[-1] if isinstance(rows[-1], dict) else {}
+                tenors = sorted((last.get("rates_percent") or {}).keys())
+                last_date = last.get("date")
+            references.append(
+                {
+                    "source_name": "U.S. Department of the Treasury",
+                    "dataset": "treasury",
+                    "identity": year,
+                    "series_ids": [f"BC_{tenor}" for tenor in tenors],
+                    "series_id_missing_reason": (
+                        None if tenors else "no_tenors_in_stored_rows"
+                    ),
+                    "units": "percent",
+                    "units_basis": "stored field rates_percent",
+                    "frequency": (
+                        "daily"
+                        if source and "daily_treasury_yield_curve" in source
+                        else None
+                    ),
+                    "frequency_missing_reason": (
+                        None
+                        if source and "daily_treasury_yield_curve" in source
+                        else "frequency_not_stated_in_stored_snapshot"
+                    ),
+                    "vintage": (doc or {}).get("retrieved_at") or fetched,
+                    "vintage_basis": "snapshot retrieved/stored time; "
+                    "source revision not stated",
+                    "source_revision": (doc or {}).get("source_revision"),
+                    "source_last_available": last_date,
+                    "source_url": source,
+                    "missing_reason": None if doc else "snapshot_not_readable",
+                }
+            )
+            if source:
+                sources.append(source)
+            if fetched:
+                retrieved.append(fetched)
+    else:
+        references.append(
+            {
+                "source_name": "U.S. Department of the Treasury",
+                "dataset": "treasury",
+                "identity": None,
+                "series_ids": None,
+                "units": None,
+                "frequency": None,
+                "vintage": None,
+                "source_url": None,
+                "missing_reason": "treasury_snapshot_not_ingested",
+            }
+        )
+
+    macro_rows = stored.get("macro") or []
+    if macro_rows:
+        for identity, source, fetched in macro_rows:
+            doc = _try_read("macro", identity)
+            rows = doc.get("data") if doc else None
+            series_id = None
+            periods = []
+            if isinstance(rows, list) and rows:
+                first = rows[0] if isinstance(rows[0], dict) else {}
+                series_id = first.get("series")
+                periods = [
+                    (r.get("year"), r.get("period"))
+                    for r in rows
+                    if isinstance(r, dict)
+                ]
+            monthly = bool(periods) and all(
+                isinstance(period, str) and period.startswith("M")
+                for _, period in periods
+            )
+            references.append(
+                {
+                    "source_name": "U.S. Bureau of Labor Statistics",
+                    "dataset": "macro",
+                    "identity": identity,
+                    "series_ids": [series_id] if series_id else None,
+                    "series_id_missing_reason": (
+                        None if series_id else "series_not_in_stored_rows"
+                    ),
+                    "units": None,
+                    "units_missing_reason": "units_not_stated_in_stored_rows",
+                    "frequency": "monthly" if monthly else None,
+                    "frequency_missing_reason": (
+                        None
+                        if monthly
+                        else "frequency_not_stated_in_stored_rows"
+                    ),
+                    "vintage": (doc or {}).get("retrieved_at") or fetched,
+                    "vintage_basis": "snapshot retrieved/stored time; "
+                    "source revision not stated",
+                    "source_revision": (doc or {}).get("source_revision"),
+                    "source_last_available": (
+                        f"{periods[0][0]}-{periods[0][1]}" if periods else None
+                    ),
+                    "source_url": source,
+                    "missing_reason": None if doc else "snapshot_not_readable",
+                }
+            )
+            if source:
+                sources.append(source)
+            if fetched:
+                retrieved.append(fetched)
+    else:
+        references.append(
+            {
+                "source_name": "U.S. Bureau of Labor Statistics",
+                "dataset": "macro",
+                "identity": None,
+                "series_ids": None,
+                "units": None,
+                "frequency": None,
+                "vintage": None,
+                "source_url": None,
+                "missing_reason": "macro_snapshot_not_ingested",
+            }
+        )
+
+    fed_rows = [
+        row for row in stored.get("news") or [] if row[0] == "fed"
+    ]
+    if fed_rows:
+        identity, source, fetched = fed_rows[0]
+        references.append(
+            {
+                "source_name": "Federal Reserve",
+                "dataset": "news",
+                "identity": identity,
+                "reference_type": "press_feed_not_statistical_series",
+                "series_ids": None,
+                "series_id_missing_reason": (
+                    "no_fed_statistical_series_stored_only_press_feed"
+                ),
+                "units": None,
+                "units_missing_reason": "not_a_statistical_series",
+                "frequency": None,
+                "frequency_missing_reason": "not_a_statistical_series",
+                "vintage": fetched,
+                "vintage_basis": "snapshot stored time",
+                "source_last_available": fetched,
+                "source_url": source,
+                "missing_reason": "no_fed_statistical_series_stored",
+            }
+        )
+        if source:
+            sources.append(source)
+        if fetched:
+            retrieved.append(fetched)
+    else:
+        references.append(
+            {
+                "source_name": "Federal Reserve",
+                "dataset": "news",
+                "identity": None,
+                "series_ids": None,
+                "units": None,
+                "frequency": None,
+                "vintage": None,
+                "source_url": None,
+                "missing_reason": "fed_snapshot_not_ingested",
+            }
+        )
+
+    complete = all(
+        ref.get("series_ids") for ref in references
+    )
+    missing_reason = (
+        None
+        if complete
+        else "macro_references_incomplete:"
+        + ",".join(
+            sorted(
+                {
+                    ref["missing_reason"]
+                    for ref in references
+                    if ref.get("missing_reason")
+                }
+            )
+        )
+    )
+    return _bundle_section(
+        {"references": references},
+        complete=complete,
+        completeness_reason=missing_reason,
+        sources=sources,
+        retrieved_at=max(retrieved) if retrieved else None,
+        freshness=_freshness_block(
+            "macro", max(retrieved) if retrieved else None
+        ),
+        missing_reason=missing_reason,
+        source_last_available=max(retrieved) if retrieved else None,
+    )
+
+
+@app.get("/v1/companies/{cik}/bundle")
+def company_bundle(
+    cik: str = CIK_PARAM,
+    provider: ProviderParam | None = Query(
+        None,
+        description="Optional provider pin for prices/corporate-action "
+        "summaries; without it summaries stay per provider, unmerged",
+    ),
+):
+    """Complete single-source company bundle by CIK.
+
+    Sections: profile, listings/instruments, facts/statements
+    summary, filings, prices summary, corporate actions,
+    sector/industry (peers identity inputs only, no ranking or
+    scoring) and macro references (Treasury/BLS/Fed). Every
+    section carries completeness, freshness, provenance and
+    missing_reason; a missing section is flagged, never invented.
+    404 only when nothing at all is stored for the CIK. Academic
+    scope only: usage_scope=academic, live_use_allowed=false,
+    valuation_eligible=false; no production use is claimed.
+    """
+    cik_key = _validate_cik(cik)
+    if provider == "massive" and not _massive_authorized():
+        raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
+    index = _identity_index()
+    tickers, candidates = _cik_candidates(cik_key, index)
+    submissions_doc = _try_read("submissions", cik_key)
+    facts_doc = _try_read("facts", cik_key)
+    if not tickers and submissions_doc is None and facts_doc is None:
+        raise HTTPException(
+            404,
+            {
+                "code": "NOT_INGESTED",
+                "cik": cik_key,
+                "missing_reason": (
+                    "no_directory_submissions_or_facts_stored_for_cik"
+                ),
+            },
+        )
+    sections = {}
+
+    if submissions_doc is not None:
+        data = submissions_doc.get("data")
+        if not isinstance(data, dict):
+            raise HTTPException(503, "EVIDENCE_MISMATCH")
+        profile_data = {
+            k: data.get(k)
+            for k in (
+                "name",
+                "cik",
+                "sic",
+                "sicDescription",
+                "tickers",
+                "exchanges",
+                "fiscalYearEnd",
+                "formerNames",
+                "entityType",
+            )
+        }
+        missing_fields = [
+            field
+            for field in ("name", "tickers")
+            if not profile_data.get(field)
+        ]
+        sections["profile"] = _doc_section(
+            submissions_doc,
+            profile_data,
+            "submissions",
+            cik_key,
+            complete=not missing_fields,
+            reason=(
+                None
+                if not missing_fields
+                else "profile fields missing: " + ",".join(missing_fields)
+            ),
+            missing=(
+                None
+                if not missing_fields
+                else "profile_fields_missing:" + ",".join(missing_fields)
+            ),
+        )
+    else:
+        directory_names = sorted(
+            {
+                row["name"]
+                for row in index["by_cik"].get(cik_key, [])
+                if row.get("name")
+            }
+        )
+        sections["profile"] = _missing_section(
+            "submissions_snapshot_not_ingested",
+            data={
+                "name": directory_names[0] if len(directory_names) == 1 else None,
+                "names": directory_names,
+                "cik": cik_key,
+                "tickers": tickers,
+                "name_source": "directory" if directory_names else None,
+            },
+        )
+
+    identity_complete = bool(candidates) and all(
+        c["identity_complete"] for c in candidates
+    )
+    listings_missing = (
+        None
+        if identity_complete
+        else "no_instrument_in_directory_for_cik"
+        if not candidates
+        else "identity_incomplete:"
+        + ",".join(
+            sorted(
+                {
+                    field
+                    for c in candidates
+                    for field in c["identity_missing_fields"]
+                }
+            )
+        )
+    )
+    sections["listings"] = _bundle_section(
+        {"tickers": tickers, "instruments": candidates},
+        complete=identity_complete,
+        completeness_reason=listings_missing,
+        sources=index["provenance"]["sources"],
+        retrieved_at=index["provenance"]["retrieved_at"],
+        freshness=_freshness_block(
+            "directory", index["provenance"]["retrieved_at"]
+        ),
+        content_sha256=index["provenance"]["content_sha256"],
+        missing_reason=listings_missing,
+        source_last_available=index["provenance"]["retrieved_at"],
+    )
+
+    if facts_doc is not None:
+        summary = _facts_summary(facts_doc)
+        statements_complete = all(
+            s["complete"] for s in summary["statements"].values()
+        )
+        sections["facts"] = _doc_section(
+            facts_doc,
+            summary,
+            "facts",
+            cik_key,
+            complete=bool(summary["taxonomies"]) and statements_complete,
+            reason=(
+                None
+                if statements_complete
+                else "selected statement concepts not all reported; "
+                "see statements.concepts_missing"
+            ),
+            missing=(
+                None
+                if summary["taxonomies"]
+                else "no_fact_taxonomies_in_snapshot"
+            ),
+        )
+    else:
+        sections["facts"] = _missing_section(
+            "facts_snapshot_not_ingested",
+            data={"taxonomies": {}, "statements": {}},
+        )
+
+    try:
+        filings_doc, _data, table, archive_refs, missing_archives, archive_sources = (
+            _load_filings(cik_key)
+        )
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        sections["filings"] = _missing_section(
+            "submissions_snapshot_not_ingested",
+            data={"total": 0, "by_form": {}},
+        )
+    else:
+        forms = [f for f in table.get("form", []) if isinstance(f, str)]
+        filed = [
+            d for d in table.get("filingDate", []) if isinstance(d, str) and d
+        ]
+        sections["filings"] = _bundle_section(
+            {
+                "total": len(forms),
+                "by_form": dict(sorted(Counter(forms).items())),
+                "latest_filed_at": max(filed) if filed else None,
+                "history_complete": not missing_archives,
+                "archive_pages_expected": len(archive_refs),
+                "archive_pages_missing": missing_archives,
+            },
+            complete=bool(forms) and not missing_archives,
+            completeness_reason=(
+                None
+                if forms and not missing_archives
+                else "archive pages missing: " + ", ".join(missing_archives)
+                if missing_archives
+                else "no_filings_in_submissions_snapshot"
+            ),
+            sources=sorted(
+                {
+                    s
+                    for s in [filings_doc.get("source"), *archive_sources]
+                    if s
+                }
+            ),
+            retrieved_at=filings_doc.get("retrieved_at")
+            or filings_doc.get("stored_at"),
+            freshness=_freshness_block(
+                "submissions",
+                filings_doc.get("stored_at"),
+                _job_status("submissions", cik_key),
+            ),
+            content_sha256=filings_doc.get("source_sha256"),
+            missing_reason=(
+                None
+                if forms and not missing_archives
+                else "filings_history_incomplete_or_empty"
+            ),
+            source_last_available=max(filed) if filed else None,
+        )
+
+    sections["prices"] = _bundle_market_summary(tickers, "prices", provider)
+    sections["corporate_actions"] = _bundle_market_summary(
+        tickers, "actions", provider
+    )
+
+    sic = None
+    sic_description = None
+    classification_source = None
+    if submissions_doc is not None and isinstance(
+        submissions_doc.get("data"), dict
+    ):
+        sic = submissions_doc["data"].get("sic")
+        sic_description = submissions_doc["data"].get("sicDescription")
+        classification_source = submissions_doc.get("source")
+    industry = None
+    industry_reason = None
+    if sic or sic_description:
+        industry = {
+            "classification_system": "SEC SIC",
+            "code": sic,
+            "description": sic_description,
+            "source": classification_source,
+            "source_url": classification_source,
+            "version": None,
+            "version_missing_reason": (
+                "classification_version_not_stated_in_stored_snapshot"
+            ),
+        }
+    else:
+        industry_reason = "sic_not_stated_in_stored_submissions"
+    sector_reason = "sector_not_stated_in_stored_snapshot_not_derived_from_sic"
+    sections["sector_industry"] = _bundle_section(
+        {
+            "sector": None,
+            "sector_missing_reason": sector_reason,
+            "industry": industry,
+            "industry_missing_reason": industry_reason,
+            "peers_inputs": {
+                "cik": cik_key,
+                "tickers": tickers,
+                "sector": None,
+                "industry_code": sic,
+                "industry_description": sic_description,
+                "classification_system": "SEC SIC" if industry else None,
+                "classification_source": classification_source,
+                "classification_version": None,
+                "note": "peers identity inputs only; no ranking or scoring",
+            },
+        },
+        complete=False,
+        completeness_reason=(
+            "sector not stored; classification version not stored"
+            if industry
+            else industry_reason
+        ),
+        sources=[classification_source] if classification_source else [],
+        retrieved_at=(
+            (submissions_doc or {}).get("retrieved_at")
+            or (submissions_doc or {}).get("stored_at")
+        ),
+        freshness=_freshness_block(
+            "submissions", (submissions_doc or {}).get("stored_at")
+        ),
+        missing_reason=sector_reason if industry else industry_reason,
+        source_last_available=(submissions_doc or {}).get("stored_at"),
+    )
+
+    sections["macro"] = _macro_references()
+
+    incomplete_sections = sorted(
+        name
+        for name, section in sections.items()
+        if not section["completeness"]["complete"]
+    )
+    all_sources = sorted(
+        {
+            source
+            for section in sections.values()
+            for source in section["provenance"]["sources"]
+        }
+    )
+    retrieved = [
+        section["provenance"]["retrieved_at"]
+        for section in sections.values()
+        if section["provenance"]["retrieved_at"]
+    ]
+    last_available = [
+        section["source_last_available"]
+        for section in sections.values()
+        if section["source_last_available"]
+    ]
+    return {
+        "cik": cik_key,
+        "tickers": tickers,
+        "instrument_candidates": candidates,
+        "provider": provider,
+        "sections": sections,
+        "incomplete_sections": incomplete_sections,
+        **_envelope(
+            sources=all_sources,
+            retrieved_at=max(retrieved) if retrieved else None,
+            freshness=_unknown_freshness(
+                "per-section freshness included"
+            ),
+            complete=not incomplete_sections,
+            completeness_reason=(
+                None
+                if not incomplete_sections
+                else "incomplete sections: " + ",".join(incomplete_sections)
+            ),
+            content_sha256=fingerprint(sections),
+            hash_scope="bundle sections",
+            missing_reason=(
+                None
+                if not incomplete_sections
+                else "incomplete_sections:" + ",".join(incomplete_sections)
+            ),
+            source_last_available=(
+                max(last_available) if last_available else None
+            ),
+            provider=provider,
+        ),
+        "identity_provenance": index["provenance"],
+    }
+
+
+
+# --------------------------------------------------------------------------
+# OpenAPI: declare the bearer scheme the middleware actually enforces
+# --------------------------------------------------------------------------
+
+_ERROR_RESPONSES = {
+    "401": {"description": "Missing or wrong bearer key"},
+    "403": {"description": "Display rights required for this source"},
+    "404": {"description": "Not ingested / unknown dataset, symbol or evidence"},
+    "409": {"description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"},
+    "422": {"description": "Validation error (bounds, date range, lengths)"},
+    "429": {"description": "Rate limited; see Retry-After"},
+    "503": {"description": "Database unavailable, key misconfigured, or evidence mismatch"},
+}
+
+
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    schema.setdefault("components", {})["securitySchemes"] = {
+        "bearerAuth": {"type": "http", "scheme": "bearer"}
+    }
+    for path, operations in schema.get("paths", {}).items():
+        for operation in operations.values():
+            if not isinstance(operation, dict):
+                continue
+            if path == "/healthz":
+                operation.pop("security", None)
+                operation.setdefault("responses", {}).setdefault(
+                    "503", _ERROR_RESPONSES["503"]
+                )
+            else:
+                operation["security"] = [{"bearerAuth": []}]
+                responses = operation.setdefault("responses", {})
+                for code, response in _ERROR_RESPONSES.items():
+                    responses.setdefault(code, response)
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = custom_openapi

@@ -1,104 +1,42 @@
 {
-  "components": {
-    "schemas": {
-      "HTTPValidationError": {
-        "properties": {
-          "detail": {
-            "items": {
-              "$ref": "#/components/schemas/ValidationError"
-            },
-            "title": "Detail",
-            "type": "array"
-          }
-        },
-        "title": "HTTPValidationError",
-        "type": "object"
-      },
-      "ValidationError": {
-        "properties": {
-          "ctx": {
-            "title": "Context",
-            "type": "object"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "loc": {
-            "items": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "integer"
-                }
-              ]
-            },
-            "title": "Location",
-            "type": "array"
-          },
-          "msg": {
-            "title": "Message",
-            "type": "string"
-          },
-          "type": {
-            "title": "Error Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "loc",
-          "msg",
-          "type"
-        ],
-        "title": "ValidationError",
-        "type": "object"
-      }
-    },
-    "securitySchemes": {
-      "bearerAuth": {
-        "scheme": "bearer",
-        "type": "http"
-      }
-    }
-  },
-  "info": {
-    "description": "Read-only US equity reference, filings and market data with per-response provenance (source_url/sources, retrieved_at, freshness, completeness, content hash).\n\nProvider pinning: market reads require an explicit provider parameter; there is no silent default. provider=combined is an explicit opt-in merge of the providers listed in providers_included, with each row keeping its own provider; rows are never silently merged or deduplicated across providers. Incomplete partitions are rejected by default with 409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to receive the rows flagged complete=false instead.\n\nCIK-first contract: /v1/companies/{cik}/... mirrors the symbol routes (facts, submissions, profile, prices, corporate-actions, filings, bundle); /v1/companies is the paginated directory. Symbol routes include the resolved CIK and instrument_id. An ambiguous symbol/share class is 409 AMBIGUOUS_SYMBOL with a candidates list, never a silent pick. Price rows are identity-joined from directory/listings (currency, exchange_mic, instrument_id, share_class, cik); unenrichable rows carry identity_complete=false with identity_missing_reason and are never relabelled.\n\nLicence scope: academic purposes, not production. usage_scope=academic by default (allowed: academic, research, internal); live_use_allowed=false and valuation_eligible=false in every response. No production use is claimed or granted. Academic, research or internal use only. Not for live trading, valuation, display or redistribution; valuation_eligible is always false, live_use_allowed is always false, and no display rights are granted by this API. The source's own licence terms govern any further use; supervisor or institutional permission to collect does not override source terms.",
-    "title": "US Equity Data API",
-    "version": "0.9.0"
-  },
   "openapi": "3.1.0",
+  "info": {
+    "title": "US Equity Data API",
+    "description": "Read-only US equity reference, filings and market data with per-response provenance (source_url/sources, retrieved_at, freshness, completeness, content hash).\n\nProvider pinning: market reads require an explicit provider parameter; there is no silent default. provider=combined is an explicit opt-in merge of the providers listed in providers_included, with each row keeping its own provider; rows are never silently merged or deduplicated across providers. Incomplete partitions are rejected by default with 409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to receive the rows flagged complete=false instead.\n\nCIK-first contract: /v1/companies/{cik}/... mirrors the symbol routes (facts, submissions, profile, prices, corporate-actions, filings, bundle); /v1/companies is the paginated directory. Symbol routes include the resolved CIK and instrument_id. An ambiguous symbol/share class is 409 AMBIGUOUS_SYMBOL with a candidates list, never a silent pick. Price rows are identity-joined from directory/listings (currency, exchange_mic, instrument_id, share_class, cik); unenrichable rows carry identity_complete=false with identity_missing_reason and are never relabelled.\n\nLicence scope: academic purposes, not production. usage_scope=academic by default (allowed: academic, research, internal); live_use_allowed=false and valuation_eligible=false in every response. No production use is claimed or granted. Academic, research or internal use only. Not for live trading, valuation, display or redistribution; valuation_eligible is always false, live_use_allowed is always false, and no display rights are granted by this API. The source's own licence terms govern any further use; supervisor or institutional permission to collect does not override source terms.",
+    "version": "1.0.0"
+  },
   "paths": {
     "/healthz": {
       "get": {
+        "summary": "Health",
         "operationId": "health_healthz_get",
         "responses": {
           "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
               }
-            },
-            "description": "Successful Response"
+            }
           },
           "503": {
             "description": "Database unavailable, key misconfigured, or evidence mismatch"
           }
-        },
-        "summary": "Health"
+        }
       }
     },
     "/readyz": {
       "get": {
+        "summary": "Ready",
         "operationId": "ready_readyz_get",
         "responses": {
           "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
               }
-            },
-            "description": "Successful Response"
+            }
           },
           "401": {
             "description": "Missing or wrong bearer key"
@@ -126,70 +64,286 @@
           {
             "bearerAuth": []
           }
+        ]
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "summary": "Status",
+        "description": "Freshness-labelled inventory: one row per dataset/identity.\n\nRows come from jobs LEFT JOIN snapshots (Massive-source snapshots\nhidden without display rights, as in catalog/coverage), so a\nfailed refresh still lists the last verified snapshot it failed\nto replace. Summary counts cover the whole (optionally\ndataset-filtered) inventory, not just the returned page. Market\nbatches are summarised per provider/kind by latest observed.\nInvalid FRESHNESS_MAX_AGE_* config answers 503, readyz-style.",
+        "operationId": "status_v1_status_get",
+        "parameters": [
+          {
+            "name": "dataset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "",
+              "title": "Dataset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
         ],
-        "summary": "Ready"
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/scheduler/health": {
+      "get": {
+        "summary": "Scheduler Health",
+        "description": "Collector health: last/next run, success/failure, stale sources.\n\nAcademic purposes, not production. Always 200 when authenticated;\nthe body's healthy flag carries the verdict.",
+        "operationId": "scheduler_health_v1_scheduler_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "422": {
+            "description": "Validation error (bounds, date range, lengths)"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/coverage": {
+      "get": {
+        "summary": "Coverage",
+        "description": "Snapshot inventory with per-input provenance and licence scope.\n\nSources without display rights are hidden. Each input carries\nsource_url, retrieved_at, content_sha256, freshness,\ncompleteness, missing_reason, source_last_available and\nusage_scope/display_rights; per-dataset summaries carry the\nnewest source date and whether it is stale.",
+        "operationId": "coverage_v1_coverage_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 500,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/catalog": {
       "get": {
+        "summary": "Catalog",
         "description": "Dataset/identity catalog; each row carries provenance + licence.\n\nRows include source_url, retrieved_at, content_sha256,\nfreshness, completeness, missing_reason, source_last_available,\nusage_scope and display_rights per source. Sources without\ndisplay rights are hidden. The bare-list shape is kept for\nbackward compatibility, so the envelope lives on each row.",
         "operationId": "catalog_v1_catalog_get",
         "parameters": [
           {
-            "in": "query",
             "name": "dataset",
+            "in": "query",
             "required": false,
             "schema": {
-              "default": "",
+              "type": "string",
               "maxLength": 64,
-              "title": "Dataset",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "prefix",
-            "required": false,
-            "schema": {
               "default": "",
-              "maxLength": 128,
-              "title": "Prefix",
-              "type": "string"
+              "title": "Dataset"
             }
           },
           {
+            "name": "prefix",
             "in": "query",
-            "name": "limit",
             "required": false,
             "schema": {
-              "default": 100,
+              "type": "string",
+              "maxLength": 128,
+              "default": "",
+              "title": "Prefix"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
               "maximum": 500,
               "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
+              "default": 100,
+              "title": "Limit"
             }
           },
           {
-            "in": "query",
             "name": "offset",
+            "in": "query",
             "required": false,
             "schema": {
-              "default": 0,
+              "type": "integer",
               "maximum": 100000,
               "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
+              "default": 0,
+              "title": "Offset"
             }
           }
         ],
         "responses": {
           "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
               }
-            },
-            "description": "Successful Response"
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           },
           "401": {
             "description": "Missing or wrong bearer key"
@@ -203,15 +357,91 @@
           "409": {
             "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
           },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/securities": {
+      "get": {
+        "summary": "Securities",
+        "operationId": "securities_v1_securities_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
           "422": {
+            "description": "Validation Error",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
-            },
-            "description": "Validation Error"
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
           },
           "429": {
             "description": "Rate limited; see Retry-After"
@@ -224,59 +454,2467 @@
           {
             "bearerAuth": []
           }
+        ]
+      }
+    },
+    "/v1/issuers/{symbol}": {
+      "get": {
+        "summary": "Profile",
+        "description": "Issuer profile by symbol; resolved CIK + instrument included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/profile for stable identity.",
+        "operationId": "profile_v1_issuers__symbol__get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          }
         ],
-        "summary": "Catalog"
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/issuers/{symbol}/filings": {
+      "get": {
+        "summary": "Filings",
+        "description": "Filings by ticker (raw SEC columns plus normalized fields).\n\nPrefer the CIK-keyed route for stable identity: tickers can be\nreused or ambiguous. history_complete=false means archive pages\nwere never ingested; the rows served are flagged, not hidden.",
+        "operationId": "filings_v1_issuers__symbol__filings_get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "form",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Form"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/filings": {
+      "get": {
+        "summary": "Company Filings",
+        "description": "Filings by CIK: clean, versioned, normalized schema.\n\nEach row: cik, accession, form, filed_at, accepted_at, period\n(null plus period_missing_reason when unreported),\nprimary_document, primary_document_url, filing_index_url,\nis_amendment. Pagination via limit/offset with total. A form\nfilter matching nothing is 200 with total=0 and missing_reason,\nnot 404. 404 NOT_INGESTED means no submissions snapshot is\nstored locally for this CIK; it does not assert the company\ndoes not exist. Same bearer auth as every other /v1 route.",
+        "operationId": "company_filings_v1_companies__cik__filings_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          },
+          {
+            "name": "form",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Exact form filter, e.g. 10-K",
+              "title": "Form"
+            },
+            "description": "Exact form filter, e.g. 10-K"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/issuers/{symbol}/facts": {
+      "get": {
+        "summary": "Facts",
+        "description": "Company facts by symbol; resolved CIK + instrument included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/facts.",
+        "operationId": "facts_v1_issuers__symbol__facts_get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "concept",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Concept"
+            }
+          },
+          {
+            "name": "taxonomy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "us-gaap",
+              "title": "Taxonomy"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/issuers/{symbol}/submissions": {
+      "get": {
+        "summary": "Submissions",
+        "description": "Submissions document by symbol; resolved CIK included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/submissions.",
+        "operationId": "submissions_v1_issuers__symbol__submissions_get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/treasury/{year}": {
+      "get": {
+        "summary": "Treasury",
+        "operationId": "treasury_v1_treasury__year__get",
+        "parameters": [
+          {
+            "name": "year",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 2100,
+              "minimum": 1900,
+              "title": "Year"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/data/{dataset}/{key}": {
+      "get": {
+        "summary": "Dataset Rows",
+        "operationId": "dataset_rows_v1_data__dataset___key__get",
+        "parameters": [
+          {
+            "name": "dataset",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "title": "Dataset"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Key"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "symbol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 32,
+              "default": "",
+              "title": "Symbol"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/stocks/{symbol}/statements/{statement}": {
+      "get": {
+        "summary": "Statements",
+        "description": "Selected statement concepts by symbol; resolved CIK included.\n\nAmbiguous symbol/share class is 409 with candidates.",
+        "operationId": "statements_v1_stocks__symbol__statements__statement__get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "statement",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Statement"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/statements/{statement}": {
+      "get": {
+        "summary": "Company Statements",
+        "description": "Selected statement concepts by CIK (mirror of symbol route).",
+        "operationId": "company_statements_v1_companies__cik__statements__statement__get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "title": "Cik"
+            }
+          },
+          {
+            "name": "statement",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Statement"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/universe/{session}": {
+      "get": {
+        "summary": "Universe",
+        "description": "Session universe for one pinned provider (required, no default).\n\nprovider=combined is explicit only; providers_included lists the\nmerged set and each row's providers_on_date shows who reported.\nIncomplete partitions are rejected 409 by default; pass\ninclude_incomplete=true for flagged rows. Rows carry\nmissing_reason and source_last_available (last price date).",
+        "operationId": "universe_v1_universe__session__get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "Session"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "archive",
+                "massive",
+                "apple",
+                "dolt",
+                "combined"
+              ],
+              "type": "string",
+              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
+              "title": "Provider"
+            },
+            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers."
+          },
+          {
+            "name": "include_sources",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Sources"
+            }
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/stocks/{symbol}/market/{kind}": {
+      "get": {
+        "summary": "Market Data",
+        "description": "Market rows for one pinned provider (required, no default).\n\nBREAKING: provider used to default to archive; omitting it is\nnow 422. provider=combined merges providers_included explicitly,\neach row labelled with its own provider. Incomplete partitions\nare rejected 409 INCOMPLETE_PARTITIONS by default (previously\nserved flagged); include_incomplete=true opts into flagged\nrows. Price rows are identity-joined from directory/listings:\ncurrency, exchange_mic, instrument_id, share_class (null plus\nreason when unstated) and cik where stored data supports them;\nunenrichable rows carry identity_complete=false with\nidentity_missing_reason and are never relabelled. An ambiguous\nsymbol/share class is 409 AMBIGUOUS_SYMBOL with candidates.\nThe response includes the resolved CIK + instrument_id.\nusage_scope/display_rights/valuation_eligible and the\nno-live-use boundary are on every response.",
+        "operationId": "market_data_v1_stocks__symbol__market__kind__get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "prices",
+                "actions"
+              ],
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "archive",
+                "massive",
+                "apple",
+                "dolt",
+                "combined"
+              ],
+              "type": "string",
+              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
+              "title": "Provider"
+            },
+            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/stocks/{symbol}/corporate-actions": {
+      "get": {
+        "summary": "Symbol Corporate Actions",
+        "description": "Corporate actions by symbol (alias of market/actions).\n\nSame provider pinning, incomplete-partition 409 semantics,\nidentity join and provenance envelope as the market route.\nAmbiguous symbol/share class is 409 with candidates.",
+        "operationId": "symbol_corporate_actions_v1_stocks__symbol__corporate_actions_get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "archive",
+                "massive",
+                "apple",
+                "dolt",
+                "combined"
+              ],
+              "type": "string",
+              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
+              "title": "Provider"
+            },
+            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/evidence/{digest}": {
+      "get": {
+        "summary": "Evidence",
+        "description": "Source receipt: source_url/sources, retrieved_at, hash, licence.",
+        "operationId": "evidence_v1_evidence__digest__get",
+        "parameters": [
+          {
+            "name": "digest",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Digest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/issuers/{symbol}/evidence/{concept}": {
+      "get": {
+        "summary": "Fact Evidence",
+        "operationId": "fact_evidence_v1_issuers__symbol__evidence__concept__get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "concept",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Concept"
+            }
+          },
+          {
+            "name": "taxonomy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "us-gaap",
+              "title": "Taxonomy"
+            }
+          },
+          {
+            "name": "unit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 32,
+              "default": "USD",
+              "title": "Unit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/stocks/{symbol}/combined/{kind}": {
+      "get": {
+        "summary": "Combine",
+        "description": "Explicit combined read, grouped for cross-provider comparison.\n\nThe route name is the explicit combined opt-in (provider may\nalso be pinned to combined; any other value is 422).\nproviders_included lists the merged set; every observation\nkeeps its own provider. Incomplete partitions are rejected 409\nby default; include_incomplete=true returns flagged groups.",
+        "operationId": "combine_v1_stocks__symbol__combined__kind__get",
+        "parameters": [
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "title": "Symbol"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "prices",
+                "actions"
+              ],
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "Start"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "End"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "combined",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional pin; this route is combined by name and only accepts provider=combined.",
+              "title": "Provider"
+            },
+            "description": "Optional pin; this route is combined by name and only accepts provider=combined."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/session/{session}/{kind}": {
+      "get": {
+        "summary": "Session Rows",
+        "description": "One verified DoltHub partition, read-only, no DDL.\n\nSingle-source by construction (provider_id=dolt; no provider is\nchosen among alternatives). Incomplete partitions are rejected\n409 by default; include_incomplete=true returns flagged rows.\n\nVerification per request: the batch digest is checked against the\nraw bytes (versions table first, batches.raw as fallback), the\npartition must have a verified_batches row bound to that digest\n(checked per partition, not across every batch), and each returned\npayload must parse with symbol/day matching its observation row and\nthis partition. The normalized checksum over the full partition\npayload set is not recomputed per request (that would defeat\npagination); it is bound at certification time and invalidated by\ntriggers on any observation/batch change, so a stale checksum\ncannot survive a write.",
+        "operationId": "session_rows_v1_session__session___kind__get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "Session"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "prices",
+                "dividends",
+                "splits"
+              ],
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "dolt",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional pin; this route serves the dolt partition only and accepts provider=dolt.",
+              "title": "Provider"
+            },
+            "description": "Optional pin; this route serves the dolt partition only and accepts provider=dolt."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/universe/{session}/gaps": {
+      "get": {
+        "summary": "Session Gaps",
+        "operationId": "session_gaps_v1_universe__session__gaps_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "title": "Session"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/profile": {
+      "get": {
+        "summary": "Company Profile",
+        "description": "Issuer profile by CIK (mirror of /v1/issuers/{symbol}).\n\n404 NOT_INGESTED means no submissions snapshot is stored for\nthis CIK; it does not assert the company does not exist.",
+        "operationId": "company_profile_v1_companies__cik__profile_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/facts": {
+      "get": {
+        "summary": "Company Facts",
+        "description": "Company facts by CIK (mirror of /v1/issuers/{symbol}/facts).",
+        "operationId": "company_facts_v1_companies__cik__facts_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          },
+          {
+            "name": "concept",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Concept"
+            }
+          },
+          {
+            "name": "taxonomy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "default": "us-gaap",
+              "title": "Taxonomy"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/submissions": {
+      "get": {
+        "summary": "Company Submissions",
+        "description": "Submissions document by CIK (mirror of symbol route).",
+        "operationId": "company_submissions_v1_companies__cik__submissions_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/prices": {
+      "get": {
+        "summary": "Company Prices",
+        "description": "Prices by CIK; provider pinning + incomplete 409 preserved.\n\nMirrors /v1/stocks/{symbol}/market/prices. Several instruments\nfor the CIK without a symbol/instrument_id selector is 409\nAMBIGUOUS_INSTRUMENT with candidates. Rows carry the identity\njoin (currency/exchange_mic/instrument_id/share_class/cik) and\nidentity_complete flags; provenance/freshness envelope included.",
+        "operationId": "company_prices_v1_companies__cik__prices_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "archive",
+                "massive",
+                "apple",
+                "dolt",
+                "combined"
+              ],
+              "type": "string",
+              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
+              "title": "Provider"
+            },
+            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "symbol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instrument selector when the CIK has several tickers",
+              "title": "Symbol"
+            },
+            "description": "Instrument selector when the CIK has several tickers"
+          },
+          {
+            "name": "instrument_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instrument selector when the CIK has several instruments",
+              "title": "Instrument Id"
+            },
+            "description": "Instrument selector when the CIK has several instruments"
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/companies/{cik}/corporate-actions": {
+      "get": {
+        "summary": "Company Corporate Actions",
+        "description": "Corporate actions by CIK/instrument with provenance.\n\nMirrors the symbol market/actions read: provider pinning is\nrequired, incomplete partitions are 409 by default, several\ninstruments without a selector is 409 with candidates.",
+        "operationId": "company_corporate_actions_v1_companies__cik__corporate_actions_get",
+        "parameters": [
+          {
+            "name": "cik",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,10}$",
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "archive",
+                "massive",
+                "apple",
+                "dolt",
+                "combined"
+              ],
+              "type": "string",
+              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
+              "title": "Provider"
+            },
+            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers."
+          },
+          {
+            "name": "include_incomplete",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
+              "default": false,
+              "title": "Include Incomplete"
+            },
+            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed."
+          },
+          {
+            "name": "symbol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instrument selector when the CIK has several tickers",
+              "title": "Symbol"
+            },
+            "description": "Instrument selector when the CIK has several tickers"
+          },
+          {
+            "name": "instrument_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instrument selector when the CIK has several instruments",
+              "title": "Instrument Id"
+            },
+            "description": "Instrument selector when the CIK has several instruments"
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 200,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/directory": {
+      "get": {
+        "summary": "Companies Directory",
+        "description": "Paginated company directory grouped by CIK.\n\nEach company: cik, name, tickers with exchange/exchange_mic,\ncurrency, share_class, instrument_id and identity completeness\nflags, plus company-level completeness. Bounded pagination\n(limit 1..500) with total. Provenance/freshness envelope from\nthe directory+listings snapshots.",
+        "operationId": "companies_directory_v1_directory_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100000,
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer key"
+          },
+          "403": {
+            "description": "Display rights required for this source"
+          },
+          "404": {
+            "description": "Not ingested / unknown dataset, symbol or evidence"
+          },
+          "409": {
+            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
+          },
+          "429": {
+            "description": "Rate limited; see Retry-After"
+          },
+          "503": {
+            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/companies": {
       "get": {
+        "summary": "Companies Directory",
         "description": "Paginated company directory grouped by CIK.\n\nEach company: cik, name, tickers with exchange/exchange_mic,\ncurrency, share_class, instrument_id and identity completeness\nflags, plus company-level completeness. Bounded pagination\n(limit 1..500) with total. Provenance/freshness envelope from\nthe directory+listings snapshots.",
         "operationId": "companies_directory_v1_companies_get",
         "parameters": [
           {
-            "in": "query",
             "name": "q",
+            "in": "query",
             "required": false,
             "schema": {
-              "default": "",
+              "type": "string",
               "maxLength": 100,
-              "title": "Q",
-              "type": "string"
+              "default": "",
+              "title": "Q"
             }
           },
           {
-            "in": "query",
             "name": "offset",
+            "in": "query",
             "required": false,
             "schema": {
-              "default": 0,
+              "type": "integer",
               "maximum": 100000,
               "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
+              "default": 0,
+              "title": "Offset"
             }
           },
           {
-            "in": "query",
             "name": "limit",
+            "in": "query",
             "required": false,
             "schema": {
-              "default": 100,
+              "type": "integer",
               "maximum": 500,
               "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
+              "default": 100,
+              "title": "Limit"
             }
           }
         ],
         "responses": {
           "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
               }
-            },
-            "description": "Successful Response"
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           },
           "401": {
             "description": "Missing or wrong bearer key"
@@ -290,16 +2928,6 @@
           "409": {
             "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
           },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
           "429": {
             "description": "Rate limited; see Retry-After"
           },
@@ -311,31 +2939,30 @@
           {
             "bearerAuth": []
           }
-        ],
-        "summary": "Companies Directory"
+        ]
       }
     },
     "/v1/companies/{cik}/bundle": {
       "get": {
+        "summary": "Company Bundle",
         "description": "Complete single-source company bundle by CIK.\n\nSections: profile, listings/instruments, facts/statements\nsummary, filings, prices summary, corporate actions,\nsector/industry (peers identity inputs only, no ranking or\nscoring) and macro references (Treasury/BLS/Fed). Every\nsection carries completeness, freshness, provenance and\nmissing_reason; a missing section is flagged, never invented.\n404 only when nothing at all is stored for the CIK. Academic\nscope only: usage_scope=academic, live_use_allowed=false,\nvaluation_eligible=false; no production use is claimed.",
         "operationId": "company_bundle_v1_companies__cik__bundle_get",
         "parameters": [
           {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
             "name": "cik",
+            "in": "path",
             "required": true,
             "schema": {
-              "description": "SEC CIK, 1-10 digits",
+              "type": "string",
               "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
+              "description": "SEC CIK, 1-10 digits",
+              "title": "Cik"
+            },
+            "description": "SEC CIK, 1-10 digits"
           },
           {
-            "description": "Optional provider pin for prices/corporate-action summaries; without it summaries stay per provider, unmerged",
-            "in": "query",
             "name": "provider",
+            "in": "query",
             "required": false,
             "schema": {
               "anyOf": [
@@ -355,17 +2982,28 @@
               ],
               "description": "Optional provider pin for prices/corporate-action summaries; without it summaries stay per provider, unmerged",
               "title": "Provider"
-            }
+            },
+            "description": "Optional provider pin for prices/corporate-action summaries; without it summaries stay per provider, unmerged"
           }
         ],
         "responses": {
           "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
               }
-            },
-            "description": "Successful Response"
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           },
           "401": {
             "description": "Missing or wrong bearer key"
@@ -379,16 +3017,6 @@
           "409": {
             "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
           },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
           "429": {
             "description": "Rate limited; see Retry-After"
           },
@@ -400,2698 +3028,70 @@
           {
             "bearerAuth": []
           }
-        ],
-        "summary": "Company Bundle"
+        ]
       }
-    },
-    "/v1/companies/{cik}/corporate-actions": {
-      "get": {
-        "description": "Corporate actions by CIK/instrument with provenance.\n\nMirrors the symbol market/actions read: provider pinning is\nrequired, incomplete partitions are 409 by default, several\ninstruments without a selector is 409 with candidates.",
-        "operationId": "company_corporate_actions_v1_companies__cik__corporate_actions_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-              "enum": [
-                "archive",
-                "massive",
-                "apple",
-                "dolt",
-                "combined"
-              ],
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "description": "Instrument selector when the CIK has several tickers",
-            "in": "query",
-            "name": "symbol",
-            "required": false,
-            "schema": {
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
               "anyOf": [
                 {
-                  "maxLength": 32,
                   "type": "string"
                 },
                 {
-                  "type": "null"
+                  "type": "integer"
                 }
-              ],
-              "description": "Instrument selector when the CIK has several tickers",
-              "title": "Symbol"
-            }
-          },
-          {
-            "description": "Instrument selector when the CIK has several instruments",
-            "in": "query",
-            "name": "instrument_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Instrument selector when the CIK has several instruments",
-              "title": "Instrument Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "start",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 200,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
+              ]
             },
-            "description": "Successful Response"
+            "type": "array",
+            "title": "Location"
           },
-          "401": {
-            "description": "Missing or wrong bearer key"
+          "msg": {
+            "type": "string",
+            "title": "Message"
           },
-          "403": {
-            "description": "Display rights required for this source"
+          "type": {
+            "type": "string",
+            "title": "Error Type"
           },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
+          "input": {
+            "title": "Input"
           },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
+          "ctx": {
+            "type": "object",
+            "title": "Context"
           }
         },
-        "security": [
-          {
-            "bearerAuth": []
-          }
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
         ],
-        "summary": "Company Corporate Actions"
+        "title": "ValidationError"
       }
     },
-    "/v1/companies/{cik}/facts": {
-      "get": {
-        "description": "Company facts by CIK (mirror of /v1/issuers/{symbol}/facts).",
-        "operationId": "company_facts_v1_companies__cik__facts_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "concept",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Concept"
-            }
-          },
-          {
-            "in": "query",
-            "name": "taxonomy",
-            "required": false,
-            "schema": {
-              "default": "us-gaap",
-              "maxLength": 64,
-              "title": "Taxonomy",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Facts"
-      }
-    },
-    "/v1/companies/{cik}/filings": {
-      "get": {
-        "description": "Filings by CIK: clean, versioned, normalized schema.\n\nEach row: cik, accession, form, filed_at, accepted_at, period\n(null plus period_missing_reason when unreported),\nprimary_document, primary_document_url, filing_index_url,\nis_amendment. Pagination via limit/offset with total. A form\nfilter matching nothing is 200 with total=0 and missing_reason,\nnot 404. 404 NOT_INGESTED means no submissions snapshot is\nstored locally for this CIK; it does not assert the company\ndoes not exist. Same bearer auth as every other /v1 route.",
-        "operationId": "company_filings_v1_companies__cik__filings_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Exact form filter, e.g. 10-K",
-            "in": "query",
-            "name": "form",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 32,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Exact form filter, e.g. 10-K",
-              "title": "Form"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Filings"
-      }
-    },
-    "/v1/companies/{cik}/prices": {
-      "get": {
-        "description": "Prices by CIK; provider pinning + incomplete 409 preserved.\n\nMirrors /v1/stocks/{symbol}/market/prices. Several instruments\nfor the CIK without a symbol/instrument_id selector is 409\nAMBIGUOUS_INSTRUMENT with candidates. Rows carry the identity\njoin (currency/exchange_mic/instrument_id/share_class/cik) and\nidentity_complete flags; provenance/freshness envelope included.",
-        "operationId": "company_prices_v1_companies__cik__prices_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-              "enum": [
-                "archive",
-                "massive",
-                "apple",
-                "dolt",
-                "combined"
-              ],
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "description": "Instrument selector when the CIK has several tickers",
-            "in": "query",
-            "name": "symbol",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 32,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Instrument selector when the CIK has several tickers",
-              "title": "Symbol"
-            }
-          },
-          {
-            "description": "Instrument selector when the CIK has several instruments",
-            "in": "query",
-            "name": "instrument_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Instrument selector when the CIK has several instruments",
-              "title": "Instrument Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "start",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 200,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Prices"
-      }
-    },
-    "/v1/companies/{cik}/profile": {
-      "get": {
-        "description": "Issuer profile by CIK (mirror of /v1/issuers/{symbol}).\n\n404 NOT_INGESTED means no submissions snapshot is stored for\nthis CIK; it does not assert the company does not exist.",
-        "operationId": "company_profile_v1_companies__cik__profile_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Profile"
-      }
-    },
-    "/v1/companies/{cik}/statements/{statement}": {
-      "get": {
-        "description": "Selected statement concepts by CIK (mirror of symbol route).",
-        "operationId": "company_statements_v1_companies__cik__statements__statement__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "statement",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Statement",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Statements"
-      }
-    },
-    "/v1/companies/{cik}/submissions": {
-      "get": {
-        "description": "Submissions document by CIK (mirror of symbol route).",
-        "operationId": "company_submissions_v1_companies__cik__submissions_get",
-        "parameters": [
-          {
-            "description": "SEC CIK, 1-10 digits",
-            "in": "path",
-            "name": "cik",
-            "required": true,
-            "schema": {
-              "description": "SEC CIK, 1-10 digits",
-              "pattern": "^[0-9]{1,10}$",
-              "title": "Cik",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Company Submissions"
-      }
-    },
-    "/v1/coverage": {
-      "get": {
-        "description": "Snapshot inventory with per-input provenance and licence scope.\n\nSources without display rights are hidden. Each input carries\nsource_url, retrieved_at, content_sha256, freshness,\ncompleteness, missing_reason, source_last_available and\nusage_scope/display_rights; per-dataset summaries carry the\nnewest source date and whether it is stale.",
-        "operationId": "coverage_v1_coverage_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 500,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Coverage"
-      }
-    },
-    "/v1/data/{dataset}/{key}": {
-      "get": {
-        "operationId": "dataset_rows_v1_data__dataset___key__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "dataset",
-            "required": true,
-            "schema": {
-              "maxLength": 64,
-              "minLength": 1,
-              "title": "Dataset",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "key",
-            "required": true,
-            "schema": {
-              "maxLength": 128,
-              "minLength": 1,
-              "title": "Key",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "symbol",
-            "required": false,
-            "schema": {
-              "default": "",
-              "maxLength": 32,
-              "title": "Symbol",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Dataset Rows"
-      }
-    },
-    "/v1/directory": {
-      "get": {
-        "description": "Paginated company directory grouped by CIK.\n\nEach company: cik, name, tickers with exchange/exchange_mic,\ncurrency, share_class, instrument_id and identity completeness\nflags, plus company-level completeness. Bounded pagination\n(limit 1..500) with total. Provenance/freshness envelope from\nthe directory+listings snapshots.",
-        "operationId": "companies_directory_v1_directory_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "q",
-            "required": false,
-            "schema": {
-              "default": "",
-              "maxLength": 100,
-              "title": "Q",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Companies Directory"
-      }
-    },
-    "/v1/evidence/{digest}": {
-      "get": {
-        "description": "Source receipt: source_url/sources, retrieved_at, hash, licence.",
-        "operationId": "evidence_v1_evidence__digest__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "digest",
-            "required": true,
-            "schema": {
-              "maxLength": 128,
-              "minLength": 1,
-              "title": "Digest",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Evidence"
-      }
-    },
-    "/v1/issuers/{symbol}": {
-      "get": {
-        "description": "Issuer profile by symbol; resolved CIK + instrument included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/profile for stable identity.",
-        "operationId": "profile_v1_issuers__symbol__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Profile"
-      }
-    },
-    "/v1/issuers/{symbol}/evidence/{concept}": {
-      "get": {
-        "operationId": "fact_evidence_v1_issuers__symbol__evidence__concept__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "concept",
-            "required": true,
-            "schema": {
-              "maxLength": 128,
-              "minLength": 1,
-              "title": "Concept",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "taxonomy",
-            "required": false,
-            "schema": {
-              "default": "us-gaap",
-              "maxLength": 64,
-              "title": "Taxonomy",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "unit",
-            "required": false,
-            "schema": {
-              "default": "USD",
-              "maxLength": 32,
-              "title": "Unit",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Fact Evidence"
-      }
-    },
-    "/v1/issuers/{symbol}/facts": {
-      "get": {
-        "description": "Company facts by symbol; resolved CIK + instrument included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/facts.",
-        "operationId": "facts_v1_issuers__symbol__facts_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "concept",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Concept"
-            }
-          },
-          {
-            "in": "query",
-            "name": "taxonomy",
-            "required": false,
-            "schema": {
-              "default": "us-gaap",
-              "maxLength": 64,
-              "title": "Taxonomy",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Facts"
-      }
-    },
-    "/v1/issuers/{symbol}/filings": {
-      "get": {
-        "description": "Filings by ticker (raw SEC columns plus normalized fields).\n\nPrefer the CIK-keyed route for stable identity: tickers can be\nreused or ambiguous. history_complete=false means archive pages\nwere never ingested; the rows served are flagged, not hidden.",
-        "operationId": "filings_v1_issuers__symbol__filings_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "form",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 32,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Form"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Filings"
-      }
-    },
-    "/v1/issuers/{symbol}/submissions": {
-      "get": {
-        "description": "Submissions document by symbol; resolved CIK included.\n\nAmbiguous symbol/share class is 409 with candidates; prefer\n/v1/companies/{cik}/submissions.",
-        "operationId": "submissions_v1_issuers__symbol__submissions_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Submissions"
-      }
-    },
-    "/v1/scheduler/health": {
-      "get": {
-        "description": "Collector health: last/next run, success/failure, stale sources.\n\nAcademic purposes, not production. Always 200 when authenticated;\nthe body's healthy flag carries the verdict.",
-        "operationId": "scheduler_health_v1_scheduler_health_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "description": "Validation error (bounds, date range, lengths)"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Scheduler Health"
-      }
-    },
-    "/v1/securities": {
-      "get": {
-        "operationId": "securities_v1_securities_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "q",
-            "required": false,
-            "schema": {
-              "default": "",
-              "maxLength": 100,
-              "title": "Q",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Securities"
-      }
-    },
-    "/v1/session/{session}/{kind}": {
-      "get": {
-        "description": "One verified DoltHub partition, read-only, no DDL.\n\nSingle-source by construction (provider_id=dolt; no provider is\nchosen among alternatives). Incomplete partitions are rejected\n409 by default; include_incomplete=true returns flagged rows.\n\nVerification per request: the batch digest is checked against the\nraw bytes (versions table first, batches.raw as fallback), the\npartition must have a verified_batches row bound to that digest\n(checked per partition, not across every batch), and each returned\npayload must parse with symbol/day matching its observation row and\nthis partition. The normalized checksum over the full partition\npayload set is not recomputed per request (that would defeat\npagination); it is bound at certification time and invalidated by\ntriggers on any observation/batch change, so a stale checksum\ncannot survive a write.",
-        "operationId": "session_rows_v1_session__session___kind__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session",
-            "required": true,
-            "schema": {
-              "format": "date",
-              "title": "Session",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "kind",
-            "required": true,
-            "schema": {
-              "enum": [
-                "prices",
-                "dividends",
-                "splits"
-              ],
-              "title": "Kind",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Optional pin; this route serves the dolt partition only and accepts provider=dolt.",
-            "in": "query",
-            "name": "provider",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "const": "dolt",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Optional pin; this route serves the dolt partition only and accepts provider=dolt.",
-              "title": "Provider"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 200,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Session Rows"
-      }
-    },
-    "/v1/status": {
-      "get": {
-        "description": "Freshness-labelled inventory: one row per dataset/identity.\n\nRows come from jobs LEFT JOIN snapshots (Massive-source snapshots\nhidden without display rights, as in catalog/coverage), so a\nfailed refresh still lists the last verified snapshot it failed\nto replace. Summary counts cover the whole (optionally\ndataset-filtered) inventory, not just the returned page. Market\nbatches are summarised per provider/kind by latest observed.\nInvalid FRESHNESS_MAX_AGE_* config answers 503, readyz-style.",
-        "operationId": "status_v1_status_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "dataset",
-            "required": false,
-            "schema": {
-              "default": "",
-              "maxLength": 64,
-              "title": "Dataset",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 500,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Status"
-      }
-    },
-    "/v1/stocks/{symbol}/combined/{kind}": {
-      "get": {
-        "description": "Explicit combined read, grouped for cross-provider comparison.\n\nThe route name is the explicit combined opt-in (provider may\nalso be pinned to combined; any other value is 422).\nproviders_included lists the merged set; every observation\nkeeps its own provider. Incomplete partitions are rejected 409\nby default; include_incomplete=true returns flagged groups.",
-        "operationId": "combine_v1_stocks__symbol__combined__kind__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "kind",
-            "required": true,
-            "schema": {
-              "enum": [
-                "prices",
-                "actions"
-              ],
-              "title": "Kind",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date",
-              "title": "Start",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date",
-              "title": "End",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Optional pin; this route is combined by name and only accepts provider=combined.",
-            "in": "query",
-            "name": "provider",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "const": "combined",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Optional pin; this route is combined by name and only accepts provider=combined.",
-              "title": "Provider"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Combine"
-      }
-    },
-    "/v1/stocks/{symbol}/corporate-actions": {
-      "get": {
-        "description": "Corporate actions by symbol (alias of market/actions).\n\nSame provider pinning, incomplete-partition 409 semantics,\nidentity join and provenance envelope as the market route.\nAmbiguous symbol/share class is 409 with candidates.",
-        "operationId": "symbol_corporate_actions_v1_stocks__symbol__corporate_actions_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-              "enum": [
-                "archive",
-                "massive",
-                "apple",
-                "dolt",
-                "combined"
-              ],
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "in": "query",
-            "name": "start",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 200,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Symbol Corporate Actions"
-      }
-    },
-    "/v1/stocks/{symbol}/market/{kind}": {
-      "get": {
-        "description": "Market rows for one pinned provider (required, no default).\n\nBREAKING: provider used to default to archive; omitting it is\nnow 422. provider=combined merges providers_included explicitly,\neach row labelled with its own provider. Incomplete partitions\nare rejected 409 INCOMPLETE_PARTITIONS by default (previously\nserved flagged); include_incomplete=true opts into flagged\nrows. Price rows are identity-joined from directory/listings:\ncurrency, exchange_mic, instrument_id, share_class (null plus\nreason when unstated) and cik where stored data supports them;\nunenrichable rows carry identity_complete=false with\nidentity_missing_reason and are never relabelled. An ambiguous\nsymbol/share class is 409 AMBIGUOUS_SYMBOL with candidates.\nThe response includes the resolved CIK + instrument_id.\nusage_scope/display_rights/valuation_eligible and the\nno-live-use boundary are on every response.",
-        "operationId": "market_data_v1_stocks__symbol__market__kind__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "kind",
-            "required": true,
-            "schema": {
-              "enum": [
-                "prices",
-                "actions"
-              ],
-              "title": "Kind",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-              "enum": [
-                "archive",
-                "massive",
-                "apple",
-                "dolt",
-                "combined"
-              ],
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "in": "query",
-            "name": "start",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start"
-            }
-          },
-          {
-            "in": "query",
-            "name": "end",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "format": "date",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 200,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Market Data"
-      }
-    },
-    "/v1/stocks/{symbol}/statements/{statement}": {
-      "get": {
-        "description": "Selected statement concepts by symbol; resolved CIK included.\n\nAmbiguous symbol/share class is 409 with candidates.",
-        "operationId": "statements_v1_stocks__symbol__statements__statement__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "symbol",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Symbol",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "statement",
-            "required": true,
-            "schema": {
-              "maxLength": 32,
-              "minLength": 1,
-              "title": "Statement",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Statements"
-      }
-    },
-    "/v1/treasury/{year}": {
-      "get": {
-        "operationId": "treasury_v1_treasury__year__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "year",
-            "required": true,
-            "schema": {
-              "maximum": 2100,
-              "minimum": 1900,
-              "title": "Year",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Treasury"
-      }
-    },
-    "/v1/universe/{session}": {
-      "get": {
-        "description": "Session universe for one pinned provider (required, no default).\n\nprovider=combined is explicit only; providers_included lists the\nmerged set and each row's providers_on_date shows who reported.\nIncomplete partitions are rejected 409 by default; pass\ninclude_incomplete=true for flagged rows. Rows carry\nmissing_reason and source_last_available (last price date).",
-        "operationId": "universe_v1_universe__session__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session",
-            "required": true,
-            "schema": {
-              "format": "date",
-              "title": "Session",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "description": "Required, pinned explicitly: no provider is chosen silently. combined is an explicit opt-in merge of providers_included (archive, dolt, apple, plus massive only when display authorization is asserted); each row keeps its own provider and rows are not deduplicated across providers.",
-              "enum": [
-                "archive",
-                "massive",
-                "apple",
-                "dolt",
-                "combined"
-              ],
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "include_sources",
-            "required": false,
-            "schema": {
-              "default": false,
-              "title": "Include Sources",
-              "type": "boolean"
-            }
-          },
-          {
-            "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-            "in": "query",
-            "name": "include_incomplete",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Incomplete partitions are rejected by default (409 INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, flagged complete=false with incomplete_partitions listed.",
-              "title": "Include Incomplete",
-              "type": "boolean"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Universe"
-      }
-    },
-    "/v1/universe/{session}/gaps": {
-      "get": {
-        "operationId": "session_gaps_v1_universe__session__gaps_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session",
-            "required": true,
-            "schema": {
-              "format": "date",
-              "title": "Session",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 100000,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "Missing or wrong bearer key"
-          },
-          "403": {
-            "description": "Display rights required for this source"
-          },
-          "404": {
-            "description": "Not ingested / unknown dataset, symbol or evidence"
-          },
-          "409": {
-            "description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          },
-          "429": {
-            "description": "Rate limited; see Retry-After"
-          },
-          "503": {
-            "description": "Database unavailable, key misconfigured, or evidence mismatch"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "summary": "Session Gaps"
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
       }
     }
   }

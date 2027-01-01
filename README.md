@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 0.9.0 (single source: `version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 1.0.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -15,7 +15,7 @@ every response.
   record, and not a production data service.**
 - Architecture: acquisition and delivery are separate — background
   workers scrape once, the API serves stored verified data repeatedly
-  and never scrapes on request. See [ARCHITECTURE.md](ARCHITECTURE.md).
+  and never scrapes on request. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## What it is / is not
 
@@ -66,6 +66,7 @@ cd us-equity-data-api
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --require-hashes -r requirements.lock
+python -m pip install --no-deps .
 ```
 
 `requirements.lock` pins exact versions with SHA-256 hashes;
@@ -111,27 +112,27 @@ use public data and need no provider API keys (your `DATA_USER_AGENT` must
 be set for SEC requests):
 
 ```sh
-python ingest.py AAPL --year 2025          # SEC directory, submissions, facts, Treasury
-python collect.py listings nasdaq          # Nasdaq symbol directory
-python collect.py listings other           # other-exchange symbol directory
-python collect.py notices nasdaq           # Nasdaq corporate-action notices
-python collect.py feeds                    # Treasury/BLS/Fed and other fixed feeds
-python issuer.py                           # issuer notices (Apple dividend history)
-python dolt.py                             # latest completed DoltHub session
-python verify_sources.py                   # verify stored bytes (copy-then-verify)
-python universe.py 2026-12-31 combined coverage.csv   # coverage report for a session
+python -m us_equity_data_api.collectors.sec AAPL --year 2025          # SEC directory, submissions, facts, Treasury
+python -m us_equity_data_api.collectors.feeds listings nasdaq          # Nasdaq symbol directory
+python -m us_equity_data_api.collectors.feeds listings other           # other-exchange symbol directory
+python -m us_equity_data_api.collectors.feeds notices nasdaq           # Nasdaq corporate-action notices
+python -m us_equity_data_api.collectors.feeds feeds                    # Treasury/BLS/Fed and other fixed feeds
+python -m us_equity_data_api.collectors.issuer                           # issuer notices (Apple dividend history)
+python -m us_equity_data_api.collectors.dolt                             # latest completed DoltHub session
+python -m us_equity_data_api.verification.sources_check                   # verify stored bytes (copy-then-verify)
+python -m us_equity_data_api.collectors.universe 2026-12-31 combined coverage.csv   # coverage report for a session
 ```
 
 Notes:
 
-- `python dolt.py YYYY-MM-DD` fetches one named session plus month-to-date
+- `python -m us_equity_data_api.collectors.dolt YYYY-MM-DD` fetches one named session plus month-to-date
   action records and replaces that month partition. The provider can lag;
   compare observation dates with the expected session yourself. Running a
   past date replaces later month data, so use a separate `DATA_DB` if you
   need to preserve it.
 - `verify_sources.py` verifies a **copy** of the database and never writes
   the live one. When upgrading a 0.3 database, back it up first, then run
-  `python verify_sources.py --certify` to register the old batches as
+  `python -m us_equity_data_api.verification.sources_check --certify` to register the old batches as
   verified in the live database (that flag is the explicit write path).
 - Use `provider=combined` for merged coverage/market results; the default
   provider on older routes remains `archive` for compatibility. The
@@ -140,14 +141,14 @@ Notes:
 More collectors:
 
 ```sh
-python ingest.py MSFT JPM CAT --year 2025 --year 2026
-python collect.py funds US
-python collect.py macro cpi            # also: core-cpi, unemployment
-python collect.py news fed
-python collect.py insiders 320193 --limit 3    # issuer CIK
-python collect.py exposure 320193              # issuer CIK
-python collect.py holdings 1067983             # manager CIK
-python collect.py signals AAPL                 # needs local NewsPulse on port 8080
+python -m us_equity_data_api.collectors.sec MSFT JPM CAT --year 2025 --year 2026
+python -m us_equity_data_api.collectors.feeds funds US
+python -m us_equity_data_api.collectors.feeds macro cpi            # also: core-cpi, unemployment
+python -m us_equity_data_api.collectors.feeds news fed
+python -m us_equity_data_api.collectors.feeds insiders 320193 --limit 3    # issuer CIK
+python -m us_equity_data_api.collectors.feeds exposure 320193              # issuer CIK
+python -m us_equity_data_api.collectors.feeds holdings 1067983             # manager CIK
+python -m us_equity_data_api.collectors.feeds signals AAPL                 # needs local NewsPulse on port 8080
 ```
 
 Recent submissions may rotate; unknown or ambiguous documents fail closed.
@@ -160,14 +161,14 @@ notice publication time is not an effective date.
 ### Historical archive and market data
 
 ```sh
-python backfill.py 2017 2018 2019 2020 2021 2022 2023 2024 2025 2026
-python universe.py 2026-12-31 archive coverage.csv
-python market.py AAPL MSFT --year 2025 --year 2026
-python backup.py verified-backup.sqlite
+python -m us_equity_data_api.collectors.archive 2017 2018 2019 2020 2021 2022 2023 2024 2025 2026
+python -m us_equity_data_api.collectors.universe 2026-12-31 archive coverage.csv
+python -m us_equity_data_api.collectors.market AAPL MSFT --year 2025 --year 2026
+python -m us_equity_data_api.storage.backup verified-backup.sqlite
 ```
 
 Backfill uses a single public ZIP from securities-js (or
-`python backfill.py --zip PATH YEARS...` for an existing download). Exit
+`python -m us_equity_data_api.collectors.archive --zip PATH YEARS...` for an existing download). Exit
 code 2 means some files were missing or invalid; valid partitions remain
 available — review the log before drawing conclusions. Read
 `/v1/universe/2026-12-31` for the coverage summary and
@@ -195,8 +196,8 @@ symbol,ex_date,type,value
 ```
 
 ```sh
-python collect.py prices AAPL --file bars.csv --source "$PRICE_SOURCE_URL"
-python collect.py actions AAPL --file actions.csv --source "$ACTION_SOURCE_URL"
+python -m us_equity_data_api.collectors.feeds prices AAPL --file bars.csv --source "$PRICE_SOURCE_URL"
+python -m us_equity_data_api.collectors.feeds actions AAPL --file actions.csv --source "$ACTION_SOURCE_URL"
 ```
 
 Read them back at `/v1/data/prices/AAPL` and `/v1/data/actions/AAPL`.
@@ -206,7 +207,7 @@ Never treat missing prices as zero or assume bars are adjusted.
 
 Only with your own Massive account and authorization: set
 `MASSIVE_API_KEY` and `MASSIVE_AUTHORIZED=yes` in the collector
-environment, then `python market.py --massive 2026-12-28 2026-12-31` for
+environment, then `python -m us_equity_data_api.collectors.market --massive 2026-12-28 2026-12-31` for
 completed days (requests are spaced 12.2 s apart; weekends are skipped,
 holidays are yours to check). Serving with `provider=massive` additionally
 requires your own display permission recorded as
@@ -217,7 +218,7 @@ cannot grant rights. Verify endpoint entitlements before use.
 
 ```sh
 export REQUIRED_DATA="directory:US,submissions:0000320193,facts:0000320193"
-python serve.py   # loopback by default; see TLS below
+python -m us_equity_data_api.serve   # loopback by default; see TLS below
 ```
 
 Keep the server and the consuming backend on the same private host. Every
@@ -251,7 +252,7 @@ Behaviour to know:
 export DATA_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 export DATA_USER_AGENT="Your Project Name you@example.com"
 docker compose up -d --build
-docker compose exec api python refresh.py    # first collect inside the container
+docker compose exec api python -m us_equity_data_api.refresh    # first collect inside the container
 curl -fsS http://127.0.0.1:8090/healthz
 ```
 
@@ -274,9 +275,9 @@ delivery, so API reads never wait for scraping.
 **Built-in scheduler (recommended for a continuously updated store):**
 
 ```sh
-python scheduler.py --list   # show jobs, cadence, last/next run; runs nothing
-python scheduler.py --once   # run due jobs once and exit
-python scheduler.py          # daemon loop (SIGTERM/SIGINT stop cleanly)
+python -m us_equity_data_api.scheduler --list   # show jobs, cadence, last/next run; runs nothing
+python -m us_equity_data_api.scheduler --once   # run due jobs once and exit
+python -m us_equity_data_api.scheduler          # daemon loop (SIGTERM/SIGINT stop cleanly)
 ```
 
 Default schedule: news every 5 minutes, SEC filings check every
@@ -294,7 +295,7 @@ configured symbols — statements update when their filings change.
 **One-shot cycle (cron/systemd timer friendly):**
 
 ```sh
-python refresh.py
+python -m us_equity_data_api.refresh
 ```
 
 Independent provider jobs run concurrently (bounded by
@@ -313,9 +314,9 @@ last verified data with a stale/failed freshness label. Plan disk
 capacity before large imports — raw source bytes are retained by
 digest.
 
-Back up with `python backup.py PATH` (SQLite online backup, source opened
+Back up with `python -m us_equity_data_api.storage.backup PATH` (SQLite online backup, source opened
 read-only, destination created `0600`, SHA-256 printed). Restore with
-`python backup.py --restore BACKUP DEST` (add `--sha256 HEX` with the
+`python -m us_equity_data_api.storage.backup --restore BACKUP DEST` (add `--sha256 HEX` with the
 digest printed at backup time, and `--overwrite` only to replace an
 existing destination; the restored copy is integrity-checked before it
 replaces anything). Backups are not encrypted; protect them like the
@@ -327,17 +328,17 @@ documented in that function's docstring.
 ## Verify and test
 
 ```sh
-python -m unittest -v        # unit tests (offline)
-python blackbox.py           # offline end-to-end checks, disposable DB and key
-python verify.py             # smoke test after ingesting AAPL + Treasury 2025
-python verify_sources.py     # replay stored bytes against a copy of the DB
+python -m unittest discover -s tests -v        # unit tests (offline)
+python tests/blackbox.py           # offline end-to-end checks, disposable DB and key
+python -m us_equity_data_api.verification.verify             # smoke test after ingesting AAPL + Treasury 2025
+python -m us_equity_data_api.verification.sources_check     # replay stored bytes against a copy of the DB
 ```
 
 With the service running and the same key in your environment:
 
 ```sh
-python verify_combined.py 2026-12-31 new-evidence   # session sweep + gap inventory
-python verify_market.py                             # 2026 year-end archive sweep
+python -m us_equity_data_api.verification.combined 2026-12-31 new-evidence   # session sweep + gap inventory
+python -m us_equity_data_api.verification.market_check                             # 2026 year-end archive sweep
 ```
 
 CI: `.github/workflows/test.yml` runs the full unit suite (offline --
@@ -350,21 +351,21 @@ UI, or a token with the workflows permission): the GitHub App used for
 automated pushes cannot push workflow files and gets a 403, so a green
 local suite does not by itself mean CI is running.
 
-Accuracy status (0.9.0): **no live result published; live accuracy
+Accuracy status (1.0.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
-tool (`python accuracy.py`) works offline against an independent
+tool (`python -m us_equity_data_api.accuracy`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
 mode is exercised against synthetic test fixtures, which are not
 accuracy evidence, so no sample size or error statistic is claimed.
-Report skeleton: `python accuracy.py --report-template`; reference
-file templates: `python accuracy.py --template csv|json`. Operators
+Report skeleton: `python -m us_equity_data_api.accuracy --report-template`; reference
+file templates: `python -m us_equity_data_api.accuracy --template csv|json`. Operators
 who choose to run a live check set their own `DATA_USER_AGENT` in
 their own environment (never committed), per SEC fair-access rules.
 
 `DATA_BASE_URL` can point the verify scripts at another address, but they
 refuse plain `http://` to non-loopback hosts and only follow
 server-supplied receipt URLs that stay on the same origin under `/v1/`.
-`python blackbox.py --live` runs the extended checks against a copy of
+`python tests/blackbox.py --live` runs the extended checks against a copy of
 your collected database (populate AAPL, Treasury 2025, feeds, insiders,
 exposure, and holdings first); `--live --audit --combined --gaps` adds the
 historical, combined, and FINRA gap checks and needs those inputs present
@@ -373,8 +374,8 @@ measured 2026-12-31 baseline, so a later provider refresh may not
 reproduce them. Gap investigation commands:
 
 ```sh
-python gaps.py 2026-12-31 --folder diagnostics
-python previous_session.py 2026-12-31 2026-12-30 diagnostics
+python -m us_equity_data_api.collectors.gaps 2026-12-31 --folder diagnostics
+python -m us_equity_data_api.collectors.previous_session 2026-12-31 2026-12-30 diagnostics
 ```
 
 (substitute the actual previous trading session, accounting for closures;
@@ -384,7 +385,7 @@ mismatch).
 ## Measured limits (read before trusting any number)
 
 From the 0.4.1 session of 2026-12-31 (summarised in
-[RELEASE.md](RELEASE.md); the underlying derived-data evidence files are
+[RELEASE.md](docs/RELEASE.md); the underlying derived-data evidence files are
 not redistributed with this repository):
 
 - **95.29% matched**: 12,633 of 13,257 listed symbols had a daily price
@@ -400,8 +401,8 @@ not redistributed with this repository):
 - Missing means no matching session row. It does not establish a
   suspension, no trading, a zero price, or a specific provider failure.
 - Full US production coverage failed; this is a research tool. See
-  [RELEASE.md](RELEASE.md) for release blockers and [EVIDENCE.md](EVIDENCE.md)
-  for the evidence contract, and [ROADMAP.md](ROADMAP.md) for integration
+  [RELEASE.md](docs/RELEASE.md) for release blockers and [EVIDENCE.md](docs/EVIDENCE.md)
+  for the evidence contract, and [ROADMAP.md](docs/ROADMAP.md) for integration
   guidance.
 
 ## Data rights (summary)
@@ -459,7 +460,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (0.9.0)
+## Contract notes (1.0.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
@@ -479,12 +480,12 @@ its output must not be presented as an official market record.
   no live use until display rights are granted per source.
 - Filings: `GET /v1/companies/{cik}/filings` is the clean CIK-keyed
   contract; symbol-keyed routes remain for compatibility.
-- Serving: `python serve.py` binds loopback. Remote serving requires
+- Serving: `python -m us_equity_data_api.serve` binds loopback. Remote serving requires
   TLS (`DATA_TLS_CERT` + `DATA_TLS_KEY`) or a TLS-terminating reverse
   proxy acknowledged via
   `DATA_REVERSE_PROXY_ACK=tls-terminating-reverse-proxy`;
   non-loopback plain HTTP is refused.
-- Accuracy: `python accuracy.py --help` cross-checks stored data
+- Accuracy: `python -m us_equity_data_api.accuracy --help` cross-checks stored data
   against an independent reference file and writes an error report;
   live SEC checks are out of scope for this academic release; see
   "Accuracy status" under Verify and test.

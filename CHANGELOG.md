@@ -2,6 +2,31 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 1.0.0 — 2027-01-01
+
+Proper package structure: src layout, no scattered root modules.
+Behaviour, routes, config and academic scope unchanged.
+
+### Breaking changes
+
+- Import paths move into the `us_equity_data_api` package (below).
+  Thin deprecated shims remain at root for `client.py`, `serve.py`,
+  `scheduler.py`, `refresh.py`, `ingest.py`, `collect.py` only.
+- Commands use module form, e.g. `python -m us_equity_data_api serve`,
+  `us-equity-data-api collect --source sec`, tests in `tests/`
+  (`python -m unittest discover -s tests`, `python tests/blackbox.py`).
+- Docs move to `docs/` (ARCHITECTURE/RELEASE/EVIDENCE/ROADMAP).
+
+| Old | New |
+| --- | --- |
+| `api.py`, `provenance.py` | `us_equity_data_api.api.routes`, `.api.provenance` |
+| `ingest.py`, `collect.py`, `grouped.py` | `collectors.sec`, `collectors.feeds`, `collectors.massive` |
+| `market/backfill/dolt/twelvedata/issuer/gaps/universe.py` | `collectors.*` (archive for backfill) |
+| `backup.py` | `storage.backup` |
+| `verify*.py`, `_verify_common.py` | `verification.*` |
+| `config/version/client/scheduler/serve/refresh/accuracy.py` | `us_equity_data_api.*` |
+| `from client import DataClient` | `from us_equity_data_api import DataClient` |
+
 ## 0.9.0 — 2027-01-01
 
 Universal configuration: one `.env` once, exact fractional volume,
