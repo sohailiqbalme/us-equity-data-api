@@ -80,8 +80,10 @@ def parse_volume(key, raw):
                 "symbol": t,
                 "date": date.fromisoformat(key).isoformat(),
                 # FINRA reported volume may be fractional; it is kept
-                # as the exact reported decimal string, unlike price-bar
-                # volume which is an integer. Never rounded.
+                # as the exact reported decimal string (trailing zeros
+                # included), like price-bar volume, which is also an
+                # exact decimal string but in canonical form. Never
+                # rounded.
                 "volume": str(v),
                 "volume_integral": v == v.to_integral_value(),
                 "line": i,

@@ -2,6 +2,43 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 0.9.0 — 2027-01-01
+
+Universal configuration: one `.env` once, exact fractional volume,
+universal client, Twelve Data adapter. Academic purposes, not
+production: live_use_allowed=false and valuation_eligible=false
+until data rights change.
+
+### Breaking changes
+
+- `volume` on every price row changes type from JSON integer to exact
+  decimal string (canonical: no exponent, no trailing fractional
+  zeros; `"240"`, `"32543793.168332"`). Fractional provider volumes
+  are preserved digit-for-digit, never rounded; negative,
+  non-numeric, NaN/Infinity and absurd magnitudes are rejected.
+  Consumers must parse volume as Decimal/string, not int. Legacy
+  stored integer volumes serve as canonical strings; identity
+  backfill migrates them in storage. Normalizer bumped to
+  `us-data/0.9.0`; legacy manual-CSV imports whose volume was
+  non-canonical (e.g. `240.0`) may fail provenance replay and should
+  be re-imported.
+- Configuration moves to one `.env` file (see `.env.example`);
+  environment variables still override file values.
+
+### Added
+
+- `.env.example` documenting every variable (fake values only),
+  stdlib `.env` auto-load on server/entry-point start, name-only
+  missing-config errors, `configured_providers` booleans and
+  `row_counts` in `/v1/status` and scheduler health (never values).
+- `python -m us_equity_data_api serve|collect --source
+  sec|massive|twelvedata|all` entry points reading the same `.env`.
+- `DataClient.from_env()` universal client (args override env).
+- Twelve Data daily collector (`provider=twelvedata`, pinned-only):
+  own key from `TWELVE_DATA_API_KEY`, free-tier pacing, provenance,
+  adjustment basis unknown, academic scope. Not live-verified; no
+  persisted cross-run daily counter (per-run 800-symbol cap).
+
 ## 0.8.0 — 2027-01-01
 
 Complete-instructions program: CI/version truth, identity backfill,

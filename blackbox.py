@@ -266,8 +266,8 @@ def run(tmp):
         price_page = get(path)
         row0 = price_page["data"][0]
         check(
-            row0["volume"] == 240
-            and isinstance(row0["volume"], int)
+            row0["volume"] == "240"
+            and isinstance(row0["volume"], str)
             and row0["currency"] == "USD"
             and row0["exchange_mic"] is None
             and row0["exchange_mic_missing_reason"]

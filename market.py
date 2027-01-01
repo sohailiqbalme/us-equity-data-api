@@ -30,6 +30,7 @@ PROVIDER_HOSTS = {
     "dolt": ("dolthub.com",),
     "apple": ("investor.apple.com",),
     "massive": ("api.massive.com",),
+    "twelvedata": ("api.twelvedata.com",),
 }
 
 MAX_PRICE = Decimal("10000000")  # 1e7
@@ -38,7 +39,13 @@ MAX_DECIMAL_EXPONENT = 30
 
 # --- Typed price-row contract (market layer) ---------------------------
 # Prices/amounts/ratios are exact decimal strings (never binary floats);
-# volume is a JSON integer; open is a decimal string or null with an
+# volume is an exact decimal string too (providers such as Massive
+# report fractional volume, e.g. 32543793.168332; it is never rounded
+# and never rejected for being non-integral). Canonical volume form:
+# plain decimal notation, no exponent, no trailing fractional zeros,
+# so integer volumes read "240", never "240.0". Legacy stored integer
+# volumes are converted to that string form when read/enriched.
+# open is a decimal string or null with an
 # explicit open_null_reason. Adjustment basis is one of raw / adjusted /
 # unknown and is stamped only from source metadata, never inferred from
 # price moves. Currency/exchange/share-class are explicit nulls with a
@@ -70,6 +77,10 @@ PROVIDER_ADJUSTMENT_BASIS = {
     "apple": {
         "adjustment_basis": "unknown",
         "adjustment_basis_source": "apple provider produces corporate actions only, no price rows",
+    },
+    "twelvedata": {
+        "adjustment_basis": "unknown",
+        "adjustment_basis_source": "twelvedata time_series response states no adjustment basis",
     },
     "massive": {
         "adjustment_basis": "raw",
@@ -161,6 +172,12 @@ FRESH_PRICE_SOURCES = {
         "requires": ["MASSIVE_API_KEY", "MASSIVE_AUTHORIZED=yes"],
         "note": "grouped daily bars (adjusted=false) + splits/dividends, "
         "paced to the provider rate limit",
+    },
+    "twelvedata": {
+        "collector": "twelvedata.py (collect --source twelvedata)",
+        "requires": ["TWELVE_DATA_API_KEY"],
+        "note": "daily time_series per symbol, free-tier pacing "
+        "(8/min, 800/day per-run cap), academic use within provider terms",
     },
     "archive": {
         "collector": "market.py / backfill.py",
@@ -460,11 +477,30 @@ def classify_missing_price(as_of, last_price_date=None, in_source=None,
     return "unknown"
 
 
-def _integral_volume(value):
+def canonical_volume(value):
+    """Exact volume as a canonical decimal string; never rounded.
+
+    Accepts int, float, Decimal and decimal-string inputs (fractional
+    volumes included). Rejects bool/None, non-numeric text, NaN and
+    infinities, negatives, and magnitudes above MAX_VOLUME (the
+    exponent bounds in _decimal also apply). Canonical form is plain
+    decimal notation with no exponent and no trailing fractional
+    zeros: 240, "240.0" and "2.4e2" all become "240", while
+    "32543793.168332" is preserved digit for digit. Trailing-zero
+    stripping is exact formatting only; the value never changes.
+    """
     volume = _decimal(value, "volume")
-    if volume < 0 or volume > MAX_VOLUME or volume != volume.to_integral_value():
-        raise ValueError("volume must be a non-negative integer")
-    return int(volume)
+    if volume < 0 or volume > MAX_VOLUME:
+        raise ValueError(
+            "volume must be a non-negative decimal no greater than "
+            + format(MAX_VOLUME, "f")
+        )
+    if volume == 0:
+        return "0"
+    text = format(volume, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
 def init(db):
@@ -903,8 +939,11 @@ def bar(symbol, day, o, h, l, c, v, basis, provider=None, exchange=None,
     """One typed daily price row.
 
     open/high/low/close are exact decimal strings; open may be null
-    only with open_null_reason. volume is an int (decimal strings such
-    as "40.0" are converted at ingest; non-integral/negative rejected).
+    only with open_null_reason. volume is a canonical exact decimal
+    string (see canonical_volume): fractional volumes such as
+    32543793.168332 are preserved digit for digit, integer volumes
+    read "240" not "240.0"; negative/non-numeric/non-finite/absurd
+    volumes are rejected, never rounded.
     ``basis`` is the legacy source wording, kept verbatim;
     adjustment_basis is its canonical raw/adjusted/unknown form.
     """
@@ -925,7 +964,7 @@ def bar(symbol, day, o, h, l, c, v, basis, provider=None, exchange=None,
     prices = list(map(positive, [c if o is None else o, h, l, c]))
     op, high, low, close = map(Decimal, prices)
     day = date.fromisoformat(day)
-    volume = _integral_volume(v)
+    volume = canonical_volume(v)
     if day > date.today() or not low <= min(op, close) <= max(op, close) <= high:
         raise ValueError("invalid bar")
     row = {
@@ -984,8 +1023,9 @@ def enrich_price_row(row, listing=None, provider=None, exchange=None,
     from a listing; a disagreeing listing value is recorded in
     identity_conflicts instead. Unknown fields stay explicit nulls
     with reasons and the row is flagged incomplete_for_valuation.
-    Legacy string volumes are converted only when integral; a
-    non-integral legacy volume raises instead of rounding.
+    Legacy volumes (stored integers, "240.0", fractional values) are
+    converted to the canonical exact decimal string; an invalid
+    volume raises instead of being rounded or silently altered.
     """
     if not isinstance(row, dict) or not row.get("symbol"):
         raise ValueError("invalid price row")
@@ -1058,7 +1098,7 @@ def enrich_price_row(row, listing=None, provider=None, exchange=None,
         out["open_null_reason"] = None
         out.setdefault("missing", [])
     if "volume" in out:
-        out["volume"] = _integral_volume(out["volume"])
+        out["volume"] = canonical_volume(out["volume"])
     out.update(identity_completeness(out))
     return out
 
@@ -1079,8 +1119,14 @@ def validate_price_row(row):
     elif not isinstance(row["open"], str) or Decimal(row["open"]) <= 0:
         raise ValueError("open must be a positive decimal string or null")
     volume = row.get("volume")
-    if isinstance(volume, bool) or not isinstance(volume, int) or volume < 0:
-        raise ValueError("volume must be a non-negative integer")
+    # Stored/served contract: canonical exact decimal string (see
+    # canonical_volume). Legacy integer volumes must pass through
+    # enrich_price_row first; a non-canonical string such as "240.0"
+    # is not a typed row.
+    if not isinstance(volume, str) or canonical_volume(volume) != volume:
+        raise ValueError(
+            "volume must be a canonical non-negative decimal string"
+        )
     if row.get("adjustment_basis") not in ADJUSTMENT_BASES:
         raise ValueError("adjustment_basis must be raw, adjusted or unknown")
     currency = row.get("currency")
@@ -1519,7 +1565,9 @@ def archive(symbol, year=None, raw=None, store=put, listing=None):
         + ("/events.json" if year is None else f"/prices/{year}.json")
     )
     raw = get(url) if raw is None else raw
-    data = json.loads(raw)
+    # parse_float=Decimal: fractional volume/prices stay exact end to
+    # end instead of passing through a binary float.
+    data = json.loads(raw, parse_float=Decimal)
     if year is None:
         rows = []
         for group in ("dividends", "splits"):

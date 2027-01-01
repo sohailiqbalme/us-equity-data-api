@@ -8,7 +8,11 @@ idempotent, appends price revisions for changed payloads, excludes
 unenrichable rows from complete partitions, and prints/writes a
 completeness report listing every unenrichable row with its
 missing_reason. Currency/MIC are never relabelled; a missing price is
-never turned into zero or a suspension.
+never turned into zero or a suspension. Enrichment also rewrites
+stored volumes to the canonical exact decimal string (legacy integer
+240 and fractional 32543793.168332 alike; never rounded), so a
+backfill run migrates legacy integer volumes in place with a price
+revision; a second run is then a no-op.
 """
 
 import argparse

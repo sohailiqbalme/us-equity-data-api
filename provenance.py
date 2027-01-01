@@ -66,7 +66,7 @@ def usage_scope(env=None):
     env = os.environ if env is None else env
     raw = str(env.get(USAGE_SCOPE_ENV) or "").strip().lower()
     return raw if raw in USAGE_SCOPES_ALLOWED else USAGE_SCOPE_DEFAULT
-PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
+PROVIDERS = ("archive", "massive", "apple", "dolt", "twelvedata", "combined")
 # provider=combined is an explicit opt-in merge of these providers
 # (plus "massive" only when display authorization is asserted); rows
 # are never silently merged or deduplicated across providers, and
@@ -120,11 +120,20 @@ def completeness_fields(complete, incomplete_partitions=None, reason=None):
     }
 
 
-def _integer_volume(value):
-    """Integer volume when the reported value is integral, else as-is."""
+def _canonical_volume(value):
+    """Volume as a canonical exact decimal string, else as-is.
+
+    Same contract as market.canonical_volume (kept local to avoid an
+    import cycle through the read layer): fractional volume is
+    preserved digit for digit, legacy integer volume serves as
+    "240" not 240 or "240.0", and nothing is ever rounded. A value
+    that is not a valid volume (negative, non-numeric, non-finite,
+    absurd magnitude) is returned untouched rather than failing the
+    read, matching the legacy-row surfacing philosophy.
+    """
     if isinstance(value, bool) or value is None:
         return value
-    if isinstance(value, int):
+    if isinstance(value, str) and (not value.strip() or len(value) > 64):
         return value
     try:
         from decimal import Decimal, InvalidOperation
@@ -132,9 +141,20 @@ def _integer_volume(value):
         number = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return value
-    if number == number.to_integral_value():
-        return int(number)
-    return value
+    if (
+        not number.is_finite()
+        or number < 0
+        or number > Decimal("1000000000000000")  # market.MAX_VOLUME
+        or abs(number.as_tuple().exponent) > 30
+        or (number and abs(number.adjusted()) > 30)
+    ):
+        return value
+    if number == 0:
+        return "0"
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
 # Price-row fields the data layer may or may not report yet. The API
@@ -173,7 +193,7 @@ def surface_price_fields(row):
         out["adjustment_basis"] = basis
         out.pop("adjustment_basis_missing_reason", None)
     if "volume" in out:
-        out["volume"] = _integer_volume(out["volume"])
+        out["volume"] = _canonical_volume(out["volume"])
     missing = out.get("missing")
     if out.get("open") is None and "open" in out:
         if not out.get("open_null_reason"):

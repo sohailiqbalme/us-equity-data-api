@@ -60,7 +60,7 @@ whole-document endpoints remain the expensive ones.
 - `DATA_API_KEY` must be at least 32 characters; clients and verify
   scripts refuse non-loopback plain-http base URLs and check same-origin
   on server-supplied receipt URLs.
-- Provenance: normalizer `us-data/0.5.0`, `retrieved_at` may be null with
+- Provenance: normalizer `us-data/0.9.0`, `retrieved_at` may be null with
   a separate `stored_at`, incomplete partitions are flagged, and evidence
   is labelled as internal consistency, not origin authentication.
 - `verify_sources.py` is copy-then-verify by default; writing

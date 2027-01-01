@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 0.8.0 (single source: `version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 0.9.0 (single source: `version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -71,30 +71,38 @@ python -m pip install --require-hashes -r requirements.lock
 `requirements.lock` pins exact versions with SHA-256 hashes;
 `--require-hashes` makes pip refuse any artifact that does not match.
 
-## Configure: your key and your SEC contact
+## Configure once: one `.env` file
 
-Generate your own API key — never copy a key from an example, a screenshot,
-or another person. Keys shorter than 32 characters are refused.
+Copy the example once, fill in your own values, and every entry point
+(server, collectors, client) reads it automatically — no interactive
+prompts, ever. Real environment variables override `.env` values.
 
 ```sh
-export DATA_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-export DATA_USER_AGENT="Your Project Name you@example.com"   # your real email
+cp .env.example .env
+# edit .env: DATA_API_KEY (generate: python3 -c "import secrets; print(secrets.token_hex(32))"),
+# DATA_USER_AGENT="Your Project Name you@example.com"  (your real email, SEC fair access)
+# optional: MASSIVE_API_KEY, TWELVE_DATA_API_KEY (your own accounts)
+python -m us_equity_data_api serve            # API on DATA_HOST:DATA_PORT (loopback default)
+python -m us_equity_data_api collect --source sec|massive|twelvedata|all
 ```
 
-Keep the key out of Git and out of shell history files you share. The same
-key is used by the server and by your consuming backend; it never belongs
-in a browser or a mobile app.
+`.env.example` documents every variable with fake values only; `.env`
+is git-ignored and must never be committed or shared. Missing required
+configuration fails at startup with one error listing the missing
+variable **names** only, never values. Optional providers without keys
+stay disabled and report `configured_providers: false` in
+`GET /v1/status` (booleans only, never key values).
 
-Optional environment: `DATA_USAGE_SCOPE` (`academic` default, or
-`research` / `internal`; any other value falls back to `academic`),
-`DATA_DB` (database path, default `market.sqlite`),
-`REQUIRED_DATA` (readiness requirements, default `directory:US`),
-`MAX_AGE_SECONDS` (readiness freshness window, default `172800`),
-`SYMBOLS`, `ISSUER_CIKS`, `MANAGER_CIKS`, `NEWS_SYMBOLS` (refresh scope),
-`ARCHIVE_BULK` / `ARCHIVE_SYMBOLS`, `DOLT_DAILY`, `APPLE_NOTICES`,
-`FINRA_SESSION`. Massive settings are described under "Optional Massive
-feed" below. `examples/sample-30-symbols.txt` is an example symbol list
-(30 large US issuers, five sectors); any symbols may be used.
+Consuming code uses the universal client, configured from the same
+environment:
+
+```python
+from client import DataClient
+client = DataClient.from_env()   # DATA_API_KEY / DATA_BASE_URL / DATA_HOST / DATA_PORT
+```
+
+Constructor arguments override the environment for tests. Provider
+pinning and fail-closed identity/incomplete behaviour are preserved.
 
 ## First collect
 
@@ -342,7 +350,7 @@ UI, or a token with the workflows permission): the GitHub App used for
 automated pushes cannot push workflow files and gets a 403, so a green
 local suite does not by itself mean CI is running.
 
-Accuracy status (0.8.0): **no live result published; live accuracy
+Accuracy status (0.9.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
 tool (`python accuracy.py`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
@@ -451,12 +459,14 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (0.8.0)
+## Contract notes (0.9.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
   Incomplete partitions return 409 unless `include_incomplete=true`.
-- Price rows are typed: integer `volume`, `open` or null +
+- Price rows are typed: exact decimal-string `volume` (fractional
+  volumes such as Massive's are preserved digit-for-digit, never
+  rounded; integer volumes read `"240"`), `open` or null +
   `open_null_reason`, currency/exchange MIC/instrument ID (null +
   reason when unstated), `adjustment_basis` raw/adjusted/unknown,
   `missing_reason` and `source_last_available_date` for gaps.

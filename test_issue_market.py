@@ -42,7 +42,7 @@ class MissingPrices(unittest.TestCase):
         row = market.bar("ABC", "2025-01-02", None, 11, 9, 10, 0, "raw")
         self.assertIsNone(row["open"])
         self.assertEqual(row["open_null_reason"], "not_stated_by_source")
-        self.assertEqual(row["volume"], 0)  # reported zero volume is data
+        self.assertEqual(row["volume"], "0")  # reported zero volume is data
 
 
 class Identity(unittest.TestCase):
@@ -106,14 +106,17 @@ class Identity(unittest.TestCase):
                   "high": "11", "low": "9", "close": "10", "volume": "40.0",
                   "basis": "unspecified"}
         row = market.enrich_price_row(legacy, {"exchange_code": "Q"})
-        self.assertEqual(row["volume"], 40)
+        self.assertEqual(row["volume"], "40")
         self.assertEqual(row["exchange_mic"], "XNAS")
         self.assertEqual(row["currency"], "USD")
         self.assertEqual(row["adjustment_basis"], "unknown")
         self.assertEqual(row["open_null_reason"], "not_stated_by_source")
         market.validate_price_row(row)
-        with self.assertRaises(ValueError):
-            market.enrich_price_row(dict(legacy, volume="40.5"))
+        # Fractional legacy volume is preserved exactly, not rejected.
+        self.assertEqual(
+            market.enrich_price_row(dict(legacy, volume="40.5"))["volume"],
+            "40.5",
+        )
 
 
 class AdjustmentBasis(unittest.TestCase):
@@ -142,7 +145,7 @@ class AdjustmentBasis(unittest.TestCase):
                             "v": "100.0"}]}
         row = grouped.parse("prices", "2025-01-02", doc)[0]
         self.assertEqual(row["adjustment_basis"], "raw")
-        self.assertEqual(row["volume"], 100)
+        self.assertEqual(row["volume"], "100")
         market.validate_price_row(row)
 
     def test_corporate_action_validation_flags_not_corrects(self):
@@ -179,13 +182,15 @@ class AdjustmentBasis(unittest.TestCase):
 
 
 class TypedContract(unittest.TestCase):
-    def test_volume_integer_conversion_and_rejection(self):
-        for value, expected in [(40, 40), ("40", 40), ("40.0", 40),
-                                ("4e2", 400), (40.0, 40), (0, 0)]:
+    def test_volume_decimal_string_conversion_and_rejection(self):
+        for value, expected in [(40, "40"), ("40", "40"), ("40.0", "40"),
+                                ("4e2", "400"), (40.0, "40"), (0, "0"),
+                                ("40.5", "40.5"), (40.5, "40.5")]:
             row = market.bar("ABC", "2025-01-02", 10, 11, 9, 10, value, "raw")
             self.assertEqual(row["volume"], expected)
-            self.assertIsInstance(row["volume"], int)
-        for bad in ["40.5", 40.5, -1, "-1", True, None, "", "nan"]:
+            self.assertIsInstance(row["volume"], str)
+        for bad in [-1, "-1", True, None, "", "nan", "inf", "abc",
+                    "1000000000000001"]:
             with self.assertRaises(ValueError, msg=repr(bad)):
                 market.bar("ABC", "2025-01-02", 10, 11, 9, 10, bad, "raw")
 
@@ -193,8 +198,11 @@ class TypedContract(unittest.TestCase):
         row = bar()
         for field in ("open", "high", "low", "close"):
             self.assertIsInstance(row[field], str, field)
-        with self.assertRaises(ValueError):
-            market.validate_price_row(dict(row, volume="100"))
+        market.validate_price_row(dict(row, volume="100"))
+        with self.assertRaises(ValueError):  # legacy int is not typed
+            market.validate_price_row(dict(row, volume=100))
+        with self.assertRaises(ValueError):  # non-canonical string
+            market.validate_price_row(dict(row, volume="100.0"))
         with self.assertRaises(ValueError):
             market.validate_price_row(dict(row, open=None,
                                            open_null_reason=None))

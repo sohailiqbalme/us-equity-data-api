@@ -11,7 +11,7 @@ named source really sent those bytes, that the bytes are current, or that
 the source permits display. Anyone who can write the database can insert
 fabricated raw bytes with a matching body; protect the database
 accordingly. The normalizer version stamped on evidence is
-`us-data/0.5.0`. `retrieved_at` may be null when the true retrieval time is
+`us-data/0.9.0`. `retrieved_at` may be null when the true retrieval time is
 unknown; `stored_at` records when the snapshot was written locally.
 Incomplete partitions are flagged as incomplete rather than certified as
 complete data.

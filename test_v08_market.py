@@ -256,6 +256,7 @@ class FreshPrices(SeededDb):
         self.assertIn("DATA_USER_AGENT", blockers)
         configured = market.fresh_price_source_status({
             "MASSIVE_API_KEY": "x", "MASSIVE_AUTHORIZED": "yes",
+            "TWELVE_DATA_API_KEY": "y",
             "DATA_USER_AGENT": "Project contact@example.org"})
         self.assertEqual(configured["live_collect_blockers"], [])
         self.assertNotIn("x", json.dumps(configured["sources"]))

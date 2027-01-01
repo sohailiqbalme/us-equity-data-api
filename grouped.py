@@ -6,6 +6,7 @@ import os
 import re
 import time
 from datetime import date, timedelta
+from decimal import Decimal
 from urllib.parse import parse_qsl, urlsplit
 
 from market import MASS, action_identity, bar, get, positive, put
@@ -218,10 +219,18 @@ def _sync(start, end, token):
                 total_bytes += len(raw)
                 if total_bytes > MAX_TOTAL_BYTES:
                     raise ValueError("aggregate response size cap exceeded")
-                data = json.loads(raw)
+                # Massive reports fractional volume (e.g.
+                # 32543793.168332): parse JSON numbers as Decimal so
+                # volume/prices are exact, never binary floats. The
+                # stored raw pages keep the plain parse so their
+                # on-disk format is unchanged.
+                data = json.loads(raw, parse_float=Decimal)
+                stored_page = json.loads(raw)
                 if not isinstance(data, dict):
                     raise ValueError("incomplete provider response")
                 current = data.pop("next_url", None)
+                if isinstance(stored_page, dict):
+                    stored_page.pop("next_url", None)
                 if current is not None and not isinstance(current, str):
                     raise ValueError("invalid next page")
                 if (
@@ -252,7 +261,7 @@ def _sync(start, end, token):
                 rows.extend(page_rows)
                 if len(rows) > MAX_ROWS:
                     raise ValueError("too many provider records")
-                pages.append(data)
+                pages.append(stored_page)
             if pages:
                 complete = True
                 if expected_total is not None and len(rows) != expected_total:

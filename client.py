@@ -1,5 +1,11 @@
 """Backend-only example adapter. Preserve the full evidence envelope.
 
+Import path (flat package, run from the repository root or with it on
+sys.path): ``from client import DataClient``. Construct directly with
+``DataClient(base_url, api_key=...)`` or from the environment with
+``DataClient.from_env()`` (DATA_API_KEY, DATA_BASE_URL, DATA_HOST,
+DATA_PORT; see from_env).
+
 The bearer key is only ever sent to an https base URL, or to plain http
 on a loopback host for local development. Request paths must stay
 relative to /v1/ so a server-supplied value cannot redirect the key to
@@ -26,7 +32,11 @@ MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 10000
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _TICKER = re.compile(r"[A-Za-z0-9.-]{1,24}")
-PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
+# "twelvedata" is pinnable here ahead of the server-side provider
+# registration (provenance.PROVIDERS); until that lands the server
+# rejects it, which fails closed rather than silently substituting
+# another provider.
+PROVIDERS = ("archive", "massive", "apple", "dolt", "twelvedata", "combined")
 USAGE_SCOPES_ALLOWED = ("academic", "research", "internal")
 
 
@@ -67,8 +77,38 @@ def _check_ticker(ticker):
     return ticker
 
 
+def _config_module():
+    try:
+        import config
+    except ImportError:
+        return None
+    return config
+
+
+def _load_config_env():
+    """Load .env-style config into os.environ when config.py exists.
+
+    Integration point: the config/entry slice owns config.py
+    (load_dotenv / data_base_url). This client only probes for it
+    defensively -- if the module is absent (older checkout) the
+    process environment is used as-is; if it is present, the first
+    available loader among load_env / load / load_dotenv /
+    ensure_loaded is called with no arguments before any variable
+    is read. A loader that raises propagates (fail closed) instead
+    of silently reading a half-loaded environment.
+    """
+    config = _config_module()
+    if config is None:
+        return
+    for name in ("load_env", "load", "load_dotenv", "ensure_loaded"):
+        loader = getattr(config, name, None)
+        if callable(loader):
+            loader()
+            return
+
+
 class DataClient:
-    def __init__(self, base_url="http://127.0.0.1:8090"):
+    def __init__(self, base_url="http://127.0.0.1:8090", api_key=None):
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url")
         parsed = urlparse(base_url.strip())
@@ -92,6 +132,79 @@ class DataClient:
                 "(127.0.0.1, localhost, ::1)"
             )
         self.base_url = base_url.strip().rstrip("/")
+        if api_key is not None and (
+            not isinstance(api_key, str) or not api_key.strip()
+        ):
+            # Name only: never echo a supplied key value in an error.
+            raise ValueError("api_key must be a non-empty string")
+        self._api_key = api_key.strip() if isinstance(api_key, str) else None
+
+    @classmethod
+    def from_env(cls, base_url=None, api_key=None, host=None, port=None,
+                 env=None):
+        """Build a client from the environment; arguments override it.
+
+        Reads (after the optional config load, see _load_config_env):
+        DATA_API_KEY (required -- a missing/blank value raises a
+        name-only error), DATA_BASE_URL (wins over host/port), else
+        DATA_HOST (default 127.0.0.1) and DATA_PORT (default 8090).
+        ``env`` is a mapping for tests and replaces os.environ (the
+        config load is skipped then, so tests stay hermetic).
+
+        DATA_HOST is the server's bind host in serve.py/compose, so a
+        bind-all value (0.0.0.0 / ::) is mapped to loopback for
+        connecting. The constructor's transport rules still apply to
+        the result: https anywhere, plain http only on loopback, so
+        DATA_BASE_URL=http://<non-loopback> is refused, key unsent.
+        """
+        if env is None:
+            _load_config_env()
+            env = os.environ
+        key = api_key if api_key is not None else env.get("DATA_API_KEY")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                "DATA_API_KEY is not set; set it in the environment "
+                "(or pass api_key=) before using DataClient.from_env()"
+            )
+        url = base_url if base_url is not None else env.get("DATA_BASE_URL")
+        if (
+            (url is None or (isinstance(url, str) and not url.strip()))
+            and host is None
+            and port is None
+        ):
+            # No explicit override: config.data_base_url is the
+            # single source of truth for host/port/TLS derivation
+            # when config.py is present; fall through to the local
+            # derivation (same rules, minus TLS) when it is not.
+            config = _config_module()
+            derive = getattr(config, "data_base_url", None)
+            if callable(derive):
+                url = derive(env)
+        if url is None or (isinstance(url, str) and not url.strip()):
+            raw_host = host if host is not None else env.get("DATA_HOST")
+            raw_host = str(raw_host).strip() if raw_host else "127.0.0.1"
+            if raw_host in ("0.0.0.0", "::", "[::]"):
+                raw_host = "127.0.0.1"
+            raw_port = port if port is not None else env.get("DATA_PORT")
+            if raw_port is None or (
+                isinstance(raw_port, str) and not raw_port.strip()
+            ):
+                raw_port = 8090
+            try:
+                port_number = int(str(raw_port).strip())
+            except ValueError:
+                raise ValueError(
+                    "DATA_PORT must be an integer port number"
+                ) from None
+            if not 1 <= port_number <= 65535:
+                raise ValueError("DATA_PORT must be between 1 and 65535")
+            bracketed = (
+                raw_host
+                if raw_host.startswith("[")
+                else f"[{raw_host}]" if ":" in raw_host else raw_host
+            )
+            url = f"http://{bracketed}:{port_number}"
+        return cls(url, api_key=key)
 
     def request(self, path, **params):
         if not isinstance(path, str) or not path:
@@ -107,7 +220,9 @@ class DataClient:
             or any(segment in (".", "..") for segment in decoded.split("/"))
         ):
             raise ValueError("path must be relative, without '..' or a scheme")
-        key = os.getenv("DATA_API_KEY")
+        # Constructor/from_env key wins; otherwise the historical
+        # behaviour of reading DATA_API_KEY at request time.
+        key = self._api_key or os.getenv("DATA_API_KEY")
         headers = {"Authorization": "Bearer " + key} if key else {}
         body = bytearray()
         with httpx.stream(

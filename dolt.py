@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from datetime import date
+from decimal import Decimal
 from urllib.parse import urlencode
 
 from market import action_identity, bar, positive, put
@@ -51,7 +52,10 @@ def fetch(sql, ref):
 
 
 def decode(raw, sql, ref):
-    page = json.loads(raw)
+    # parse_float=Decimal: fractional volume/prices stay exact instead
+    # of passing through a binary float. The stored bundle keeps the
+    # raw response text verbatim, so its format is unchanged.
+    page = json.loads(raw, parse_float=Decimal)
     if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
         raise ValueError("unexpected, incomplete or failed response")
     if (
@@ -175,8 +179,11 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
                         currency=x.get("currency"),
                         share_class=x.get("share_class"),
                     )
+                    # volume is a canonical decimal string ("0" is
+                    # the only zero form).
                     r["activity"] = (
-                        "zero_volume" if r["volume"] == 0 else "reported_volume"
+                        "zero_volume" if r["volume"] == "0"
+                        else "reported_volume"
                     )
                 elif table == "split":
                     r = {

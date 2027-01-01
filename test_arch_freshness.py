@@ -331,10 +331,10 @@ class FreshnessBlockTests(FreshnessBase):
         body = self.client.get("/v1/data/prices/ABC").json()
         # Existing fields unchanged.
         self.assertEqual(body["total"], 1)
-        # Stored fields preserved; 0.7.0 surfaces typed/identity fields.
+        # Stored fields preserved; volume serves as the exact decimal
+        # string it was stored as (canonical form).
         for key, value in PRICES_BODY[0].items():
-            expected = int(value) if key == "volume" else value  # 0.7.0 typed volume
-            self.assertEqual(body["data"][0][key], expected)
+            self.assertEqual(body["data"][0][key], value)
         self.assertIn("currency", body["data"][0])
         self.assertIn("source_sha256", body)
         self.assertIn("evidence", body)
@@ -354,8 +354,7 @@ class FreshnessBlockTests(FreshnessBase):
             self.assertEqual(response.status_code, 200)
             body = response.json()
             for key, value in PRICES_BODY[0].items():
-                expected = int(value) if key == "volume" else value
-                self.assertEqual(body["data"][0][key], expected)
+                self.assertEqual(body["data"][0][key], value)
             freshness = body["freshness"]
             self.assertTrue(freshness["stale"])
             self.assertEqual(freshness["status"], "failed")

@@ -224,8 +224,8 @@ class CoreFixTests(unittest.TestCase):
         ingest.save("directory", "US", DIRECTORY_URL, DIRECTORY_RAW,
                     retrieved_at=stamp, source_revision="rev-1")
         doc = provenance.verified_read("directory", "US")
-        self.assertEqual(provenance.RULES, "us-data/0.5.0")
-        self.assertEqual(doc["evidence"]["normalizer"], "us-data/0.5.0")
+        self.assertEqual(provenance.RULES, "us-data/0.9.0")
+        self.assertEqual(doc["evidence"]["normalizer"], "us-data/0.9.0")
         self.assertEqual(doc["retrieved_at"], stamp)
         self.assertEqual(doc["source_revision"], "rev-1")
         self.assertIsNotNone(doc["stored_at"])
@@ -277,7 +277,7 @@ class CoreFixTests(unittest.TestCase):
             [(i["dataset"], i["identity"]) for i in one["identities"]],
             [("directory", "US"), ("funds", "US")],
         )
-        self.assertEqual(one["normalizer"], "us-data/0.5.0")
+        self.assertEqual(one["normalizer"], "us-data/0.9.0")
 
     def test_receipt_rights_both_branches(self):
         # Archive branch: licensed bytes stored as a prices snapshot.
@@ -407,13 +407,13 @@ class CoreFixTests(unittest.TestCase):
             version_raw = db.execute("SELECT raw FROM versions").fetchone()[0]
         self.assertEqual(batch_raw, b"")
         self.assertEqual(version_raw, b'{"v":1}')
-        self.assertEqual(normalizer, "us-data/0.5.0")
+        self.assertEqual(normalizer, "us-data/0.9.0")
         rows, total, meta = provenance.all_observations(
             "ABC", "prices", "2025-01-01", "2025-01-31", provider="archive"
         )
         self.assertEqual((len(rows), total), (1, 1))
         self.assertTrue(meta["complete"])
-        self.assertEqual(rows[0]["evidence"]["normalizer"], "us-data/0.5.0")
+        self.assertEqual(rows[0]["evidence"]["normalizer"], "us-data/0.9.0")
         self.assertTrue(rows[0]["complete"])
 
     def test_retention_prune(self):
@@ -551,7 +551,7 @@ class CoreFixTests(unittest.TestCase):
             "evidence": {
                 "dataset": "facts",
                 "identity": "0000000001",
-                "normalizer": "us-data/0.5.0",
+                "normalizer": "us-data/0.9.0",
                 "source_receipt": "/v1/evidence/" + "ab" * 32,
             },
         }

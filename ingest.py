@@ -30,7 +30,7 @@ YIELDS = (
 
 # Normalizer version stamped into every snapshot/batch at ingest time.
 # provenance.RULES mirrors this; responses report the stored value.
-NORMALIZER = "us-data/0.5.0"
+NORMALIZER = "us-data/0.9.0"
 LEGACY_NORMALIZER = "us-data/legacy"
 
 MAX_RAW_BYTES = 64 * 1024 * 1024

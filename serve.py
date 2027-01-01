@@ -22,6 +22,8 @@ security decision, enforced here before the server starts:
     on any bind. A key file readable by group/other produces a
     warning (chmod 600 it); it is not silently accepted as fine.
 
+On start, main() loads a .env file via config.load_dotenv (./.env,
+then the package directory's .env; real environment variables win).
 CLI flags override the environment: --host, --port, --tls-cert,
 --tls-key, --reverse-proxy-ack (takes the same exact value),
 --log-level. ``python serve.py --check-config`` validates and prints
@@ -300,6 +302,16 @@ def build_parser():
 
 
 def main(argv=None, env=None):
+    if env is None:
+        # Central .env load (config.py): ./.env, then package-dir
+        # .env; real environment variables override file values. An
+        # explicitly passed env (tests) is used exactly as given.
+        try:
+            from config import load_dotenv
+
+            load_dotenv()
+        except ImportError:
+            pass
     args = build_parser().parse_args(argv)
     try:
         config = validate_config(

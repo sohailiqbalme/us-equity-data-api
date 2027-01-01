@@ -304,8 +304,9 @@ class ProviderPinningTests(IssueApiBase):
             first["open_null_reason"], "open_not_reported_by_source"
         )
         self.assertEqual(first["missing_reason"], "missing_fields:open")
-        self.assertEqual(first["volume"], 240)
-        self.assertIsInstance(first["volume"], int)
+        # Legacy "240.0" serves as the canonical decimal string.
+        self.assertEqual(first["volume"], "240")
+        self.assertIsInstance(first["volume"], str)
         # Present fields pass through untouched.
         self.assertEqual(second["currency"], "USD")
         self.assertEqual(second["exchange_mic"], "XNAS")
@@ -459,8 +460,8 @@ class LicenceAndProvenanceTests(IssueApiBase):
         self.assert_envelope(body)
         self.assertEqual(body["source_last_available"], "2025-01-02")
         row = body["data"][0]
-        self.assertEqual(row["volume"], 240)
-        self.assertIsInstance(row["volume"], int)
+        self.assertEqual(row["volume"], "240")
+        self.assertIsInstance(row["volume"], str)
         self.assertEqual(row["currency"], "USD")
         self.assertIsNone(row["exchange_mic"])
         self.assertTrue(row["exchange_mic_missing_reason"])
@@ -664,7 +665,7 @@ class SessionAndOpenApiTests(IssueApiBase):
         self.assertEqual(body["content_sha256"], digest)
         self.assertIn("dolthub.com", body["source_url"])
         row = body["data"][0]
-        self.assertEqual(row["volume"], 100)
+        self.assertEqual(row["volume"], "100")
         self.assertTrue(row["open_null_reason"])
         self.assertIsNone(row["currency"])
         self.assertTrue(row["currency_missing_reason"])

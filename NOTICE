@@ -65,6 +65,11 @@ which each source may be collected at all is:
   anything is shown to anyone (permission_required until asserted,
   then operator_authorized; the flags record an assertion, they
   cannot grant rights).
+- Twelve Data: only under the operator's own Twelve Data account
+  and API key (TWELVE_DATA_API_KEY), for academic use within Twelve
+  Data's own terms and rate limits; no redistribution, and no
+  display rights are granted by this API.
+  display_rights: not_granted_by_this_api.
 - NewsPulse (local): separate project; its records carry their own
   provenance and terms. display_rights: not_granted_by_this_api.
 - Manual CSV imports: only data the operator is permitted to use,
@@ -133,6 +138,19 @@ Massive (optional grouped daily feed)
   before any Massive data is shown to anyone (MASSIVE_AUTHORIZED /
   MASSIVE_DISPLAY_AUTHORIZED flags record your assertion; they cannot grant
   rights). No Massive data or credentials are included in this repository.
+
+Twelve Data (optional daily bars)
+  Daily time_series bars via https://api.twelvedata.com , only with
+  your own Twelve Data account and your own API key
+  (TWELVE_DATA_API_KEY), for academic use within Twelve Data's own
+  terms -- including its plan rate limits (free tier pacing and
+  daily cap are enforced conservatively by the collector). No
+  Twelve Data credentials or data are included in this repository.
+  Do not redistribute collected Twelve Data records, and do not
+  display them to end users: display rights are not granted by
+  this API, and any display requires your own authorization from
+  Twelve Data. The adjustment basis of these bars is not stated by
+  the source response and is recorded as unknown.
 
 NewsPulse (local signals, optional)
   If you run the separate NewsPulse service on the same host, this software

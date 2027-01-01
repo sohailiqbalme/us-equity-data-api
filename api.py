@@ -933,8 +933,11 @@ def _enrich_price_row(row, index=None, hint=None, candidate_cache=None):
                 )
             else:
                 prepared.pop("adjustment_basis", None)
-    # A non-integral legacy volume must not fail the identity join;
-    # it is restored untouched below.
+    # Volume contract: the API serves volume as a canonical exact
+    # decimal string (fractional volumes such as 32543793.168332
+    # preserved digit for digit, integer volumes as "240" not 240 or
+    # "240.0"; never rounded). An invalid legacy volume must not fail
+    # the identity join; it is restored untouched below.
     volume = prepared.pop("volume", None)
     has_volume = "volume" in row
     enrich_error = None
@@ -952,9 +955,7 @@ def _enrich_price_row(row, index=None, hint=None, candidate_cache=None):
             enriched[field] = value
     if has_volume:
         try:
-            enriched["volume"] = market.enrich_price_row(
-                {"symbol": symbol, "volume": volume, "open": "1"}
-            )["volume"]
+            enriched["volume"] = market.canonical_volume(volume)
         except (ValueError, TypeError):
             enriched["volume"] = volume
     if "open" not in row:
@@ -1590,6 +1591,43 @@ def _market_freshness(kind, provider, now=None):
     return _freshness_block(kind, latest_raw, now=now)
 
 
+def _configured_providers(env=None):
+    """Which optional providers are configured: presence booleans only.
+
+    Values are never returned -- a configured provider shows as true
+    whether its credential is a real key or a placeholder, and the
+    credential itself (or the SEC contact address) never leaves the
+    process. sec = DATA_USER_AGENT declared; massive =
+    MASSIVE_API_KEY present; twelvedata = TWELVE_DATA_API_KEY
+    present; news = NEWS_API_KEY present. Delegates to
+    config.configured_providers when config.py is present (single
+    source of truth for the mapping); the local fallback below
+    mirrors it for checkouts without config.py.
+    """
+    env = os.environ if env is None else env
+    try:
+        import config
+    except ImportError:
+        config = None
+    delegate = getattr(config, "configured_providers", None)
+    if callable(delegate):
+        result = delegate(env)
+        return {
+            name: bool(result.get(name))
+            for name in ("sec", "massive", "twelvedata", "news")
+        }
+
+    def present(*names):
+        return any(str(env.get(name) or "").strip() for name in names)
+
+    return {
+        "sec": present("DATA_USER_AGENT"),
+        "massive": present("MASSIVE_API_KEY"),
+        "twelvedata": present("TWELVE_DATA_API_KEY"),
+        "news": present("NEWS_API_KEY"),
+    }
+
+
 @app.get("/v1/status")
 def status(
     dataset: str = Query("", max_length=64),
@@ -1606,6 +1644,11 @@ def status(
     batches are summarised per provider/kind by latest observed.
     Invalid FRESHNESS_MAX_AGE_* config answers 503, readyz-style.
     """
+    # Body also carries configured_providers (presence booleans
+    # only, never credential values) and row_counts (cheap
+    # per-dataset/per-table counts); freshness is per dataset and
+    # per market group, plus the top-level freshness block. Kept
+    # out of the docstring so the pinned openapi.json is unchanged.
     now = datetime.now(UTC)
     max_ages = {}
 
@@ -1655,6 +1698,56 @@ def status(
                 batch_rows = db.execute(
                     f"SELECT provider,kind,observed,source FROM batches {batch_where}"
                 ).fetchall()
+            # Cheap row counts (indexed COUNT/GROUP BY, no payload
+            # reads). Massive-source rows stay hidden without display
+            # rights, exactly as in the datasets/market lists above,
+            # so counts cannot leak a hidden provider's footprint.
+            row_counts = {"datasets": {}, "market": {}, "tables": {}}
+            snapshot_where = (
+                "WHERE (?='' OR dataset=?)"
+                if _massive_authorized()
+                else "WHERE (?='' OR dataset=?) "
+                "AND (source IS NULL OR NOT is_massive_source(source))"
+            )
+            row_counts["datasets"] = {
+                name: count
+                for name, count in db.execute(
+                    f"SELECT dataset,count(*) FROM snapshots "
+                    f"{snapshot_where} GROUP BY dataset",
+                    (dataset, dataset),
+                )
+            }
+            for table in ("snapshots", "jobs", "batches", "observations"):
+                if table not in tables:
+                    continue
+                if table == "snapshots" and not _massive_authorized():
+                    count = db.execute(
+                        "SELECT count(*) FROM snapshots WHERE source IS NULL "
+                        "OR NOT is_massive_source(source)"
+                    ).fetchone()[0]
+                elif table in ("batches", "observations") and (
+                    not _massive_authorized()
+                ):
+                    count = db.execute(
+                        f"SELECT count(*) FROM {table} "
+                        "WHERE provider != 'massive'"
+                    ).fetchone()[0]
+                else:
+                    count = db.execute(
+                        f"SELECT count(*) FROM {table}"
+                    ).fetchone()[0]
+                row_counts["tables"][table] = count
+            if "observations" in tables:
+                market_where = (
+                    "" if _massive_authorized() else "WHERE provider != 'massive'"
+                )
+                row_counts["market"] = {
+                    f"{provider}/{kind}": count
+                    for provider, kind, count in db.execute(
+                        "SELECT provider,kind,count(*) FROM observations "
+                        f"{market_where} GROUP BY provider,kind"
+                    )
+                }
     except HTTPException:
         raise
     except (FileNotFoundError, sqlite3.Error):
@@ -1764,6 +1857,8 @@ def status(
         "limit": limit,
         "offset": offset,
         "summary": summary,
+        "configured_providers": _configured_providers(),
+        "row_counts": row_counts,
         "datasets": page,
         "market": market_entries,
         **_envelope(
@@ -1813,6 +1908,8 @@ def scheduler_health(request: Request):
     # Auth + rate limit enforced by guard middleware (all but /healthz).
     body = scheduler.scheduler_health(env=os.environ)
     body.pop("state_path", None)  # never leak local filesystem paths
+    # Presence booleans only, as on /v1/status; never credential values.
+    body["configured_providers"] = _configured_providers()
     body.update(licence_fields())
     return body
 

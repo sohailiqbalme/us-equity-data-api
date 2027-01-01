@@ -1,9 +1,11 @@
 cache/
+data/
 *.sqlite*
 *.db
 *.sqlite3
 .env
 .env*
+!.env.example
 *.key
 *.pem
 .venv/

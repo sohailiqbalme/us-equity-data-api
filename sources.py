@@ -478,6 +478,35 @@ def _csv_rows(raw, header):
     return rows
 
 
+def _canonical_volume(text):
+    """Exact volume as a canonical decimal string; never rounded.
+
+    Same contract and bounds as market.canonical_volume (kept local
+    so this validation module stays import-light): fractional volume
+    is preserved digit for digit, integer volume reads "240" not
+    "240.0"; negative, non-numeric, non-finite and absurd-magnitude
+    values are rejected.
+    """
+    text = (text or "").strip()
+    if len(text) > 64 or not _NUMBER_RE.fullmatch(text):
+        raise ValueError("invalid volume")
+    volume = Decimal(text)
+    if (
+        not volume.is_finite()
+        or volume < 0
+        or volume > Decimal("1000000000000000")  # market.MAX_VOLUME
+        or volume.as_tuple().exponent < -30
+        or (volume and abs(volume.adjusted()) > 30)
+    ):
+        raise ValueError("invalid volume")
+    if volume == 0:
+        return "0"
+    canonical = format(volume, "f")
+    if "." in canonical:
+        canonical = canonical.rstrip("0").rstrip(".")
+    return canonical
+
+
 def bars(raw, key):
     _symbol(key, "key")
     rows = {}
@@ -496,12 +525,8 @@ def bars(raw, key):
             for k in ("open", "high", "low", "close")
         ]
         o, h, l, c = prices
-        volume = _decimal(row["volume"], "volume", minimum=Decimal(0))
-        if (
-            not all(x > 0 for x in prices)
-            or not l <= min(o, c) <= max(o, c) <= h
-            or volume != volume.to_integral_value()
-        ):
+        volume = _canonical_volume(row["volume"])
+        if not all(x > 0 for x in prices) or not l <= min(o, c) <= max(o, c) <= h:
             raise ValueError("invalid OHLCV")
         rows[day] = {
             "symbol": key,
@@ -511,7 +536,7 @@ def bars(raw, key):
             "high": row["high"].strip(),
             "low": row["low"].strip(),
             "close": row["close"].strip(),
-            "volume": row["volume"].strip(),
+            "volume": volume,
         }
     return [rows[d] for d in sorted(rows)]
 
