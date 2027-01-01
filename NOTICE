@@ -1,0 +1,107 @@
+US Equity Data API (us-equity-data-api)
+https://github.com/sohailiqbalme/us-equity-data-api
+Copyright (c) 2027 Sohail Iqbal
+
+Code licence
+------------
+The source code in this repository is licensed under the MIT License; see
+LICENSE. That licence covers the code only. It grants no rights to any data
+the code downloads, stores, or serves. All data remains subject to the terms
+of the source it came from, summarised below. This notice is a summary, not
+legal advice; read each source's own terms before relying on it.
+
+Your responsibilities as a user
+-------------------------------
+- Collect your own data. This repository ships code, tests, and
+  documentation only — no database and no collected provider data.
+- Use your own SEC contact email in DATA_USER_AGENT, as SEC fair-access
+  policy requires a declared contact for automated requests.
+- Generate your own DATA_API_KEY (at least 32 characters; see README.md).
+  Never copy a key from an example, a screenshot, or another person.
+- Do not redistribute collected provider data — including databases,
+  backups, exports, or derived files that reproduce a provider's records —
+  unless that provider's terms clearly allow it.
+- Prices obtained from DoltHub or from the securities-js archive are
+  research candidates only. They are not licensed here for display to end
+  users or for valuation, and their upstream provenance and adjustment basis
+  are not fully confirmed.
+- Nothing this software returns is investment advice. It is built for
+  research and analysis use; see README.md for measured limits.
+
+Data sources
+------------
+SEC EDGAR (U.S. Securities and Exchange Commission)
+  Company submissions, Company Facts, the ticker directory, insider and
+  institutional filings, via https://www.sec.gov/edgar and the data APIs
+  described at
+  https://www.sec.gov/search-filings/edgar-application-programming-interfaces
+  Follow SEC fair-access rules: declare a real contact email in
+  DATA_USER_AGENT and keep request rates modest.
+
+US Treasury
+  Daily par yield curve rates from the Treasury XML feed:
+  https://home.treasury.gov/treasury-daily-interest-rate-xml-feed
+
+BLS (U.S. Bureau of Labor Statistics)
+  CPI, core CPI, and unemployment series via https://www.bls.gov/developers/
+
+Federal Reserve
+  Press-release RSS feeds, e.g. https://www.federalreserve.gov/feeds/press_all.xml
+
+Nasdaq Trader
+  Symbol directories (nasdaqlisted / otherlisted) and corporate-action
+  notices: https://www.nasdaqtrader.com/trader.aspx?id=symboldirdefs and
+  https://www.nasdaqtrader.com/rss.aspx?feed=currentheadlines&categorylist=105
+
+FINRA
+  Daily Regulation SHO short-sale volume files:
+  https://cdn.finra.org/equity/regsho/daily/
+  FINRA data is subject to FINRA's terms of use; it is used here only as an
+  independent presence check, never converted into a price.
+
+DoltHub — post-no-preference/stocks
+  Daily OHLCV, dividend, and split candidate rows from the public database
+  at https://www.dolthub.com/repositories/post-no-preference/stocks
+  The database's upstream provenance and redistribution rights are
+  unconfirmed. Treat its rows as research candidates only: do not display
+  them to end users, do not use them for valuation, and do not redistribute
+  them.
+
+securities-js/market-data (historical archive)
+  Historical daily bars and corporate-action events from
+  https://github.com/securities-js/market-data , licensed by its authors
+  under Creative Commons Attribution 4.0 International (CC BY 4.0):
+  https://creativecommons.org/licenses/by/4.0/
+  Credit: securities-js/market-data (https://github.com/securities-js/market-data),
+  used under CC BY 4.0; this software normalizes the JSON, filters invalid
+  rows, and reports gaps, so the data served is a modified form of the
+  original. The archive's own upstream origins are mixed, so CC BY 4.0
+  credit does not by itself clear every upstream restriction — assess before
+  any redistribution. The archive stopped updating on 2026-07-06.
+
+Apple investor relations
+  Dividend declaration/record/payment history from Apple's public investor
+  page: https://investor.apple.com/dividend-history/default.aspx
+  Used only when explicitly enabled (APPLE_NOTICES=yes).
+
+Massive (optional grouped daily feed)
+  Only usable with your own Massive account, your own API key, and your own
+  authorization for the specific use — including separate display rights
+  before any Massive data is shown to anyone (MASSIVE_AUTHORIZED /
+  MASSIVE_DISPLAY_AUTHORIZED flags record your assertion; they cannot grant
+  rights). No Massive data or credentials are included in this repository.
+
+NewsPulse (local signals, optional)
+  If you run the separate NewsPulse service on the same host, this software
+  can ingest its local signal records. Those records carry their own source
+  provenance; NewsPulse is a separate project with its own licence and
+  data-source terms, and its signals are evidence for review, not trading
+  signals or advice.
+
+No investment advice; research scope
+----------------------------------------------
+This software collects and serves data with provenance for study and
+research. It does not recommend buying, selling, or holding any security,
+and its output must not be presented as investment advice or as an official
+market record. Coverage and accuracy limits are stated in README.md and
+RELEASE.md.

@@ -1,0 +1,23 @@
+# Explicit allowlist: only the runtime modules and the lockfile enter the
+# build context. Keep in sync with the COPY list in Dockerfile.
+*
+!requirements.lock
+!api.py
+!ingest.py
+!provenance.py
+!market.py
+!sources.py
+!collect.py
+!dolt.py
+!grouped.py
+!universe.py
+!gaps.py
+!issuer.py
+!backfill.py
+!refresh.py
+!reconcile.py
+!client.py
+!backup.py
+!previous_session.py
+!scheduler.py
+!verify_sources.py

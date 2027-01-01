@@ -1,0 +1,8 @@
+# Example/sample symbol list only: 30 large US issuers across five sectors.
+# Any symbols may be used; nothing in the package is specific to this list.
+# Use e.g. SYMBOLS="$(grep -v '^#' examples/sample-30-symbols.txt | tr '\n' ' ')"
+AAPL MSFT NVDA GOOGL META AVGO
+JNJ UNH LLY ABBV MRK PFE
+JPM BAC GS MS WFC V
+AMZN TSLA HD MCD NKE SBUX
+CAT GE HON RTX UPS BA

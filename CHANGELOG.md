@@ -1,0 +1,185 @@
+# Changelog — US Equity Data API
+
+Repository: https://github.com/sohailiqbalme/us-equity-data-api
+
+## Unreleased
+
+### Fixed
+
+- Filing history truncation: `filings.files` archived submissions
+  pages are now followed at ingest (each page stored verbatim as a
+  `submissions-archive` snapshot, identity bound to the issuer CIK),
+  merged with `filings.recent` deduplicated by accession number, and
+  served by `/v1/issuers/{symbol}/filings` with
+  `history_complete` / `archive_pages_missing` labelling when a page
+  was never ingested. Archive references are validated (own-CIK name,
+  no duplicates, sane ranges/counts) before collection follows them;
+  duplicate pages never duplicate rows, non-empty recent values are
+  never overwritten by an archive page, and amendments are kept
+  alongside originals rather than replacing them. Filing collection
+  (`collect.py` insiders/holdings/exposure) scans the full merged
+  history and reports missing archive pages as failures.
+- Competing cost concepts: new generic `statement_facts` selection
+  decides canonical `cost_of_revenue` per annual period from
+  `CostOfRevenue` / `CostOfGoodsAndServicesSold` candidates by
+  entity, exact period and unit, filing completeness (a partial
+  amendment never replaces a fuller original), and reconciliation
+  (`revenue - cost = gross profit` in the same filing). It never
+  selects by magnitude, tag preference, or issuer. Distinct values
+  that cannot be separated fail closed as `AMBIGUOUS` with no
+  selected value; rejected candidates keep their reasons, and
+  order-of-magnitude reconciliation misses are flagged
+  `SUSPECTED_SCALE_ERROR` (flagged, never rescaled). The income
+  statement response carries these decisions under `selections`
+  alongside the verbatim raw concepts.
+- Company Facts validation now rejects malformed accession numbers,
+  non-date period/filed stamps, inverted periods, and empty forms at
+  ingest instead of storing them for downstream consumers to trip on.
+
+## 0.6.0 — 2027-01-01
+
+Architecture release: data acquisition and data delivery are separated
+completely. Background workers scrape once; the API serves stored,
+verified, freshness-labelled data repeatedly and never scrapes on
+request. See ARCHITECTURE.md for the design, worker/schedule tables,
+performance targets, and the staged roadmap.
+
+### Added
+
+- Parallel collection: `refresh.py` runs independent provider jobs
+  concurrently (bounded by `REFRESH_PARALLEL`, default 4, validated
+  1..16), sequential within a provider so rate limits hold. One job
+  failing or timing out never stops the others; `refresh-status.json`
+  records per-job group and duration, still written atomically.
+- Built-in scheduler (`scheduler.py`): daemon loop, `--once`, and
+  `--list`/`--dry-run`. News 5m, SEC filings check 15m (configured
+  symbols; no EDGAR current-filings collector yet), corporate actions
+  and feeds 6h, directory/listings daily, prices after US market close
+  (weekdays, America/New_York, `SCHEDULER_MARKET_CLOSE`, default
+  16:30 ET), historical incremental and integrity verification daily.
+  Per-job enable/cadence environment overrides, no self-overlap,
+  exponential failure backoff, persisted state in
+  `scheduler-status.json`, graceful SIGTERM/SIGINT, single-daemon lock.
+- Freshness-labelled serving: authenticated `GET /v1/status` (per
+  dataset/identity last attempt, last success, age, and
+  fresh/stale/failed/never status; market batch summary; Massive
+  display-rights hiding preserved) and a `freshness` block on dataset
+  and market responses. Per-dataset max-age defaults match the
+  schedule and are environment-overridable
+  (`FRESHNESS_MAX_AGE_<DATASET>`, `FRESHNESS_MAX_AGE_SECONDS`). A
+  failed collector never breaks reads: last verified data is served
+  labelled stale/failed.
+- `ARCHITECTURE.md`: scrape-once-serve-repeatedly design, worker and
+  refresh tables, performance targets (labelled as targets), evidence
+  and freshness contract, and Stage 2 triggers for
+  PostgreSQL/Valkey/Parquet (adopt only when multi-writer/multi-host,
+  measured cache need, or archive size demands it).
+- Docker image now ships `scheduler.py` and `verify_sources.py`;
+  Compose gains an opt-in `scheduler` profile service sharing the
+  store volume.
+
+### Changed
+
+- SQLite runs in WAL mode with `busy_timeout=30000` and
+  `synchronous=NORMAL` so parallel writers and API readers coexist;
+  schema creation is race-safe on a fresh database.
+- Verified-read cache no longer deep-copies whole documents on a hit
+  (body hash binds the content; JSON is re-parsed), and ticker
+  resolution uses a digest-keyed index. Local benchmark medians are
+  recorded in RELEASE.md.
+- Normalizer stays `us-data/0.5.0`: parsing/normalization did not
+  change in this release, so stored evidence stamps remain accurate.
+
+### Breaking changes
+
+- None to existing response fields: `freshness` is additive, and
+  `/v1/status` is a new endpoint. `refresh-status.json` per-job entries
+  gain `group` and `duration_seconds`, and a spawn failure is recorded
+  as returncode `"error"` instead of crashing the cycle.
+
+## 0.5.0 — 2027-01-01
+
+Security and sharing release. Fixes the twelve Medium findings (S-01..S-12)
+of the 0.4.1 security audit (2027-01-01) and prepares the package for use by
+other people: code licence, data-rights notice, and no redistributed
+provider data.
+
+### Audit fixes
+
+- S-01: authenticated work is bounded — SQL pagination, capped date ranges
+  and offsets, rate/concurrency limits, and no whole-document re-verification
+  on every read.
+- S-02: `/healthz` is DDL-free and reports 503 when the database is missing
+  instead of creating it; read paths use a read-only connection; the
+  database file is created with restrictive permissions.
+- S-03: display-rights gates apply on every read path — dataset allowlist on
+  `/v1/data/{dataset}/{key}`, source-based rights checks including receipts,
+  and parsed-hostname comparison instead of substring matching.
+- S-04: provenance is bound to the actual bytes — source host validated per
+  dataset at ingest, actual revision/digest and normalizer version
+  (`us-data/0.5.0`) stored, older-than-current partitions rejected, and
+  evidence labelled honestly as internal consistency, not origin
+  authentication.
+- S-05: key hygiene — `DATA_API_KEY` must be at least 32 characters,
+  throttling added, clients and verify scripts refuse non-loopback plain
+  `http://` base URLs, and server-supplied receipt/ref URLs get a
+  same-origin check before any authenticated request follows them.
+- S-06: supply chain pinned — `requirements.lock` carries SHA-256 hashes
+  (install with `--require-hashes`), the Docker base image is digest-pinned,
+  GitHub Actions are pinned to commit SHAs, and `requirements.txt` pins
+  `lxml==6.2.1` to match the lock.
+- S-07: parser and memory limits — streamed downloads with byte counters,
+  file/row/node caps, quadratic scans fixed, and retention bounds.
+- S-08: stored values validated — URL scheme/host allowlists, symbol/name/
+  currency checks, magnitude bounds, spreadsheet-formula escaping in CSV
+  output, and identity binding inside documents (BLS series, archive symbol,
+  filing CIK).
+- S-09: completeness and atomicity — incomplete partitions are flagged
+  instead of silently certified, multi-partition refreshes are atomic or
+  clearly marked partial, total-count checks on paginated feeds, and
+  per-partition certification checks.
+- S-10: `verify_sources.py` is copy-then-verify by default and never writes
+  the live database; writing `verified_batches` to the live database now
+  requires the explicit `--certify` flag.
+- S-11: the production image copies an explicit list of runtime modules
+  only — no tests, blackbox, or verify scripts.
+- S-12: licensing — MIT `LICENSE` for the code, `NOTICE` covering every data
+  source and its terms, and the `evidence/` directory of derived provider
+  data removed from the repository (see breaking changes).
+
+### Breaking changes
+
+- Universal naming: market rows carry `valuation_eligible` (always
+  `false` for research-candidate prices). The package is consumer-neutral:
+  any application can integrate over the HTTP API.
+
+- `DATA_API_KEY` shorter than 32 characters is refused; generate a fresh key
+  (see README.md) instead of reusing a short one.
+- `/healthz` returns 503 when the database file is missing (it no longer
+  creates the database as a side effect).
+- Ingest validates the source host per dataset; snapshots whose source URL
+  does not match the expected host are rejected.
+- `/v1/data/{dataset}/{key}` enforces a dataset allowlist and rights checks;
+  previously readable unlisted datasets now return an error.
+- Pagination `offset` and market date ranges are capped; oversized requests
+  return 422 instead of scanning unbounded data.
+- Rate limits apply to authenticated routes; clients must back off on 429.
+- `evidence/` is removed from the repository. It contained derived provider
+  data that must not be redistributed; the 0.4.1 measurements it supported
+  are summarised in RELEASE.md and retained privately by the author.
+- `retrieved_at` may now be `null` when the true retrieval time is unknown;
+  a separate `stored_at` records when the snapshot was written locally.
+- `all_observations` (internal provenance helper) changed signature; it is
+  not a public API, but anything importing it must be updated.
+- Incomplete partitions are flagged in responses instead of being presented
+  as certified complete data.
+
+## 0.4.1 — 2027-01-01
+
+Private research package as audited: SEC EDGAR, Treasury, BLS, Federal
+Reserve, Nasdaq Trader, FINRA, DoltHub, securities-js archive, Apple issuer
+notices, optional Massive grouped feed, and optional local NewsPulse
+signals, served from SQLite behind a single bearer key. Measured on the
+2026-12-31 session: 12,633 of 13,257 listed symbols matched a daily price
+(95.29%), 624 missing; historical archive stopped 2026-07-06. No code
+licence or data-rights notice; not ready for public or production use.

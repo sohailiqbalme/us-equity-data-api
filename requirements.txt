@@ -1,0 +1,7 @@
+# Direct dependencies, pinned to the exact versions in requirements.lock.
+# Install from requirements.lock (with --require-hashes) for a verified set;
+# this file exists so the lock can be regenerated deliberately.
+fastapi==0.141.1
+uvicorn==0.52.1
+httpx==0.28.1
+lxml==6.2.1

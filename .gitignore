@@ -1,0 +1,16 @@
+cache/
+*.sqlite*
+*.db
+*.sqlite3
+.env
+.env*
+*.key
+*.pem
+.venv/
+__pycache__/
+refresh-status.json
+scheduler-status.json
+scheduler.lock
+*.sqlite.lock
+coverage.csv
+diagnostics/

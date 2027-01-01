@@ -1,0 +1,62 @@
+services:
+  api:
+    build: .
+    # Loopback only: the API speaks plain HTTP and must not be exposed
+    # directly. Put a TLS reverse proxy in front for any remote access.
+    ports: ["127.0.0.1:8090:8090"]
+    environment:
+      # Required, fail-closed: generate your own key (>= 32 characters),
+      # e.g. python3 -c "import secrets; print(secrets.token_hex(32))"
+      DATA_API_KEY: ${DATA_API_KEY:?set your own generated DATA_API_KEY}
+      DATA_USER_AGENT: ${DATA_USER_AGENT:?set real SEC contact}
+      SYMBOLS: ${SYMBOLS:-AAPL}
+      ARCHIVE_BULK: ${ARCHIVE_BULK:-no}
+      ISSUER_CIKS: ${ISSUER_CIKS:-}
+      MANAGER_CIKS: ${MANAGER_CIKS:-}
+      REQUIRED_DATA: ${REQUIRED_DATA:-directory:US}
+    volumes: ["store:/data"]
+    restart: unless-stopped
+    # Hardening: immutable root filesystem (DATA_DB lives on the writable
+    # store volume at /data), no capabilities, no privilege escalation,
+    # bounded resources. /tmp is a small tmpfs for scratch space.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  # Background collector daemon. Disabled by default: enable with
+  #   docker compose --profile scheduler up -d
+  # It shares the store volume with the API; acquisition and delivery
+  # stay separate processes. See ARCHITECTURE.md.
+  scheduler:
+    build: .
+    profiles: ["scheduler"]
+    command: ["python", "scheduler.py"]
+    environment:
+      DATA_USER_AGENT: ${DATA_USER_AGENT:?set real SEC contact}
+      SYMBOLS: ${SYMBOLS:-AAPL}
+      NEWS_SYMBOLS: ${NEWS_SYMBOLS:-}
+      ARCHIVE_BULK: ${ARCHIVE_BULK:-no}
+      ARCHIVE_SYMBOLS: ${ARCHIVE_SYMBOLS:-}
+      ISSUER_CIKS: ${ISSUER_CIKS:-}
+      MANAGER_CIKS: ${MANAGER_CIKS:-}
+      APPLE_NOTICES: ${APPLE_NOTICES:-no}
+      DOLT_DAILY: ${DOLT_DAILY:-yes}
+    volumes: ["store:/data"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+volumes:
+  store:
