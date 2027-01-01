@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 1.0.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 1.1.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -351,7 +351,7 @@ UI, or a token with the workflows permission): the GitHub App used for
 automated pushes cannot push workflow files and gets a 403, so a green
 local suite does not by itself mean CI is running.
 
-Accuracy status (1.0.0): **no live result published; live accuracy
+Accuracy status (1.1.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
 tool (`python -m us_equity_data_api.accuracy`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
@@ -460,7 +460,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (1.0.0)
+## Contract notes (1.1.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.

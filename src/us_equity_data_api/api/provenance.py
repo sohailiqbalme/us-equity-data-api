@@ -183,15 +183,51 @@ def surface_price_fields(row):
         "source_last_available_date"
     ):
         out["source_last_available"] = out["source_last_available_date"]
-    basis = out.get("adjustment_basis") or out.get("basis")
-    if basis is None:
-        out["adjustment_basis"] = None
-        out.setdefault(
-            "adjustment_basis_missing_reason", "not_reported_by_source"
-        )
+    # Every served price row carries provider + adjustment_basis.
+    # Provider is the row's stated provider, or an explicit null with
+    # a reason when no source states one (never invented). The basis
+    # is always canonical raw/adjusted/unknown: a stated adjustment
+    # basis wins, then a stated legacy basis (canonicalised), then
+    # the provider's own metadata stamp, else unknown. It is never
+    # null and never a legacy alias such as "unspecified".
+    provider = out.get("provider")
+    if isinstance(provider, str) and provider.strip():
+        out["provider"] = provider.strip()
+        out["provider_missing_reason"] = None
     else:
-        out["adjustment_basis"] = basis
-        out.pop("adjustment_basis_missing_reason", None)
+        out["provider"] = None
+        out["provider_missing_reason"] = (
+            out.get("provider_missing_reason")
+            or "provider_not_stated_by_source"
+        )
+    from us_equity_data_api.collectors.market import (
+        ADJUSTMENT_BASES,
+        adjustment_basis_for,
+        normalize_adjustment_basis,
+    )
+
+    basis = None
+    basis_source = out.get("adjustment_basis_source")
+    if out.get("adjustment_basis") in ADJUSTMENT_BASES:
+        basis = out["adjustment_basis"]
+    elif out.get("basis") is not None:
+        try:
+            basis = normalize_adjustment_basis(out["basis"])
+            basis_source = basis_source or "stated by source row metadata"
+        except (ValueError, TypeError):
+            basis = None
+    if basis is None:
+        try:
+            stamped = adjustment_basis_for(out["provider"])
+        except (ValueError, TypeError):
+            stamped = adjustment_basis_for(None)
+        basis = stamped["adjustment_basis"]
+        basis_source = stamped["adjustment_basis_source"]
+    out["adjustment_basis"] = basis
+    out["adjustment_basis_source"] = basis_source or (
+        "stated by source row metadata"
+    )
+    out.pop("adjustment_basis_missing_reason", None)
     if "volume" in out:
         out["volume"] = _canonical_volume(out["volume"])
     missing = out.get("missing")
@@ -410,11 +446,21 @@ def receipt(digest):
                 rejected = (
                     "v.rejected" if "rejected" in verified_columns else "NULL"
                 )
+                verified_digest = (
+                    "v.digest" if "digest" in verified_columns else "NULL"
+                )
+                rejects_count = (
+                    "(SELECT count(*) FROM rejects r WHERE "
+                    "r.provider=b.provider AND r.kind=b.kind AND "
+                    "r.partition=b.partition)"
+                    if table_columns(db, "rejects")
+                    else "0"
+                )
                 batches = db.execute(
                     f"""SELECT b.provider,b.kind,b.partition,b.source,b.observed,
                     {_col(batch_columns, "b", "normalizer")},
                     {_col(batch_columns, "b", "source_revision")},
-                    {complete},{rejected}
+                    {complete},{rejected},{verified_digest},{rejects_count}
                     FROM batches b LEFT JOIN verified_batches v
                     USING(provider,kind,partition)
                     WHERE b.digest=? ORDER BY b.provider,b.kind,b.partition""",
@@ -509,15 +555,50 @@ def receipt(digest):
         "normalizer": normalizer or LEGACY_NORMALIZER,
         **licence_fields(source),
     }
-    if batches and batches[0][7] is not None:
-        result["complete"] = bool(batches[0][7])
-        result["rejected"] = batches[0][8] or 0
-        result["completeness"] = completeness_fields(
-            result["complete"],
-            reason=None
-            if result["complete"]
-            else "partition certified incomplete; rejected rows excluded",
-        )
+    if batches:
+        # One digest can back several partitions; completeness is
+        # the aggregate over all of them, never just the first.
+        # A verified row with a NULL complete flag is a legacy row
+        # (migration defaults it to complete, as check_partitions
+        # reads it); no verified row at all is unknown. Rejected
+        # rows recorded in either place make a partition incomplete.
+        incomplete = []
+        unknown = False
+        total_rejected = 0
+        for row in batches:
+            rejected = max(row[8] or 0, row[10] or 0)
+            total_rejected += rejected
+            if row[9] is None:
+                unknown = True
+                continue
+            complete = True if row[7] is None else bool(row[7])
+            if not complete or rejected:
+                incomplete.append(
+                    {
+                        "provider": row[0],
+                        "kind": row[1],
+                        "partition": row[2],
+                        "rejected": rejected,
+                        "reason": "partition_incomplete",
+                    }
+                )
+        if incomplete:
+            result["complete"] = False
+            result["rejected"] = total_rejected
+            result["completeness"] = completeness_fields(
+                False,
+                incomplete,
+                "partition certified incomplete; rejected rows excluded",
+            )
+        elif unknown:
+            result["completeness"] = completeness_fields(
+                None,
+                reason="no partition completeness record for this receipt",
+            )
+        else:
+            result["complete"] = True
+            result["rejected"] = total_rejected
+            result["completeness"] = completeness_fields(True)
     else:
         result["completeness"] = completeness_fields(
             None, reason="no partition completeness record for this receipt"
@@ -676,7 +757,13 @@ def market_record(row):
         locator["page"] = r["source_page"]
     if "source_id" in r:
         locator["id"] = r["source_id"]
-    surfaced = surface_price_fields(r) if kind == "prices" else dict(r)
+    if kind == "prices":
+        # The partition provider is authoritative for the row (a
+        # payload provider field never relabels it), and the
+        # adjustment-basis stamp follows that provider.
+        surfaced = surface_price_fields({**r, "provider": provider})
+    else:
+        surfaced = dict(r)
     if kind != "prices":
         surfaced.setdefault("missing_reason", None)
     record = {
@@ -743,8 +830,9 @@ def check_partitions(db, partition_keys):
     try:
         batch_columns = table_columns(db, "batches")
         verified_columns = table_columns(db, "verified_batches")
+        rejects_columns = table_columns(db, "rejects")
     except sqlite3.Error:
-        batch_columns = verified_columns = set()
+        batch_columns = verified_columns = rejects_columns = set()
     for key in partition_keys:
         provider, kind, partition = key
         entry = {
@@ -787,6 +875,19 @@ def check_partitions(db, partition_keys):
                                 True if verified[1] is None else bool(verified[1])
                             )
                             entry["rejected"] = verified[2] or 0
+                    if rejects_columns:
+                        # Rejected rows recorded in the rejects table
+                        # count even when a legacy/manual verified row
+                        # claims complete with rejected=0; universe
+                        # audit has always counted them this way.
+                        count = db.execute(
+                            "SELECT count(*) FROM rejects WHERE "
+                            "provider=? AND kind=? AND partition=?",
+                            key,
+                        ).fetchone()[0]
+                        entry["rejected"] = max(entry["rejected"], count)
+                    if entry["rejected"]:
+                        entry["complete"] = False
             except sqlite3.Error:
                 raise HTTPException(503, "EVIDENCE_MISMATCH")
         result[(provider, kind, partition)] = entry
@@ -979,7 +1080,12 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
             and parsed.get("date") == row[11]
             and start <= row[11] <= end
         )
-        records.append(market_record(row[:10]))
+        # Per-row completeness is the partition status check_partitions
+        # computed (legacy NULL defaults, rejected rows downgrade),
+        # not the raw stored flag, so rows and meta never disagree.
+        entry = status.get((row[4], row[6], row[5])) or {}
+        record_row = (*row[:8], entry.get("complete"), row[9])
+        records.append(market_record(record_row))
     return records, total, meta
 
 

@@ -346,7 +346,7 @@ class OpenApiTests(FixBase):
         on_disk = json.loads((Path(__file__).parents[1] / "openapi.json").read_text())
         self.assertEqual(on_disk, app.openapi())
         self.assertEqual(app.title, "US Equity Data API")
-        self.assertEqual(app.version, "1.0.0")
+        self.assertEqual(app.version, "1.1.0")
         scheme = on_disk["components"]["securitySchemes"]["bearerAuth"]
         self.assertEqual(scheme, {"type": "http", "scheme": "bearer"})
         health = on_disk["paths"]["/healthz"]["get"]

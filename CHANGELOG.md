@@ -2,6 +2,36 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 1.1.0 — 2027-01-01
+
+GOJO fix loop: evidence-validation and incomplete-partition audits,
+field inventory for manifest freezing. Academic gate unchanged
+(`valuation_eligible=false`, `live_use_allowed=false`); one exact
+decimal `volume`, no integer raw volume.
+
+### Breaking / shape changes
+
+- Partitions with rejected rows, and identity-downgraded partitions on
+  re-put/recertify, stay incomplete: 409 by default where previously
+  served `complete=true`. Receipt `complete` aggregates all partitions
+  for a digest. Gaps completeness can be false with zero unpriced.
+- Universe 409 `detail.incomplete_partitions` is a list of partition
+  dicts (was int count; top-level count preserved).
+- Price rows always carry `provider` (null + reason when unstated)
+  and canonical `adjustment_basis` (never null/`"unspecified"`).
+- `twelvedata` is now a pinnable HTTP provider (OpenAPI enum).
+- Evidence parsers accept more legitimate payloads (BLS unpublished
+  `-` values as null+reason, FINRA facility lists and zero-row files,
+  listing symbology suffixes, duplicate-row dedupe); blank
+  otherlisted `Exchange` is null, never relabelled Nasdaq. Stored
+  snapshots built from padded/lowercase `Test Issue` files or
+  duplicate listing headers may replay-mismatch until re-ingested.
+
+### Added
+
+- `docs/FIELD-INVENTORY.md`: per-dataset field inventory with types,
+  sources, null+reason rules and valuation-dependence marks.
+
 ## 1.0.0 — 2027-01-01
 
 Proper package structure: src layout, no scattered root modules.

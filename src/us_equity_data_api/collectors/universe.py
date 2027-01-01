@@ -18,9 +18,15 @@ from us_equity_data_api.collectors.market import (
     instrument_identity,
     price_freshness,
 )
-from us_equity_data_api.api.provenance import fingerprint, pointer, require, sha
+from us_equity_data_api.api.provenance import (
+    fingerprint,
+    pointer,
+    providers_included,
+    require,
+    sha,
+)
 
-PROVIDERS = ("archive", "dolt", "apple", "massive", "combined")
+PROVIDERS = ("archive", "dolt", "apple", "massive", "twelvedata", "combined")
 _FORMULA_RE = re.compile(r"^[\s]*[=+\-@|%]")
 
 
@@ -85,47 +91,68 @@ def _completeness(db, names, tables):
     else:
         raw_expr = "b.raw"
         join = ""
+    # Provider pinning: only the pinned providers' partitions count.
+    # Another provider's manifest (archive's) must not block a
+    # dolt/twelvedata universe; when archive is pinned it is already
+    # in names.
     batches = db.execute(
         "SELECT b.provider,b.kind,b.partition,b.digest,"
         f"{raw_expr} FROM batches b {join} "
-        f"WHERE b.provider IN ({placeholders}) OR b.kind='manifest'",
+        f"WHERE b.provider IN ({placeholders}) "
+        "ORDER BY b.provider,b.kind,b.partition",
         names,
     ).fetchall()
     for _provider, _kind, _partition, digest, raw in batches:
         require(raw is not None and sha(raw) == digest)
     verified = {}
-    complete_column = False
     if "verified_batches" in tables:
         columns = {
             r[1] for r in db.execute("PRAGMA table_info(verified_batches)")
         }
         if {"provider", "kind", "partition", "digest"} <= columns:
-            complete_column = "complete" in columns
-            select = "provider,kind,partition,digest" + (
-                ",complete" if complete_column else ""
-            )
-            for row in db.execute(f"SELECT {select} FROM verified_batches"):
+            complete_expr = "complete" if "complete" in columns else "NULL"
+            rejected_expr = "rejected" if "rejected" in columns else "NULL"
+            for row in db.execute(
+                "SELECT provider,kind,partition,digest,"
+                f"{complete_expr},{rejected_expr} FROM verified_batches"
+            ):
                 verified[row[:3]] = row[3:]
-    rejected = set()
+    rejected_counts = {}
     if "rejects" in tables:
-        rejected = {
-            tuple(r)
+        rejected_counts = {
+            tuple(r[:3]): r[3]
             for r in db.execute(
-                "SELECT DISTINCT provider,kind,partition FROM rejects"
+                "SELECT provider,kind,partition,count(*) FROM rejects "
+                "GROUP BY provider,kind,partition"
             )
         }
-    incomplete = 0
+    details = []
     for provider, kind, partition, digest, _raw in batches:
         key = (provider, kind, partition)
         state = verified.get(key)
-        if (
-            state is None
-            or state[0] != digest
-            or (complete_column and not state[1])
-            or key in rejected
-        ):
-            incomplete += 1
-    return len(batches), incomplete
+        rejected = max(
+            (state[2] or 0) if state else 0,
+            rejected_counts.get(key, 0),
+        )
+        if state is None or state[0] != digest:
+            reason = "partition_unverified"
+        elif (state[1] is not None and not state[1]) or rejected:
+            # A legacy NULL complete flag defaults to complete, the
+            # same reading as provenance.check_partitions; rejected
+            # rows recorded in either place make it incomplete.
+            reason = "partition_incomplete"
+        else:
+            continue
+        details.append(
+            {
+                "provider": provider,
+                "kind": kind,
+                "partition": partition,
+                "rejected": rejected,
+                "reason": reason,
+            }
+        )
+    return len(batches), len(details), details
 
 
 def audit(day, provider, include_sources=False):
@@ -185,8 +212,13 @@ def audit(day, provider, include_sources=False):
                 for s, v in manifest_symbols.items()
                 if isinstance(v, dict) and v.get("country") == "US"
             }
-        names = ("dolt", "apple", "archive") if provider == "combined" else (provider,)
-        partitions_checked, incomplete = _completeness(db, names, tables)
+        # Same provider set as a market read: combined is archive/
+        # dolt/apple, plus massive only when display authorization
+        # is asserted (providers_included).
+        names = tuple(providers_included(provider))
+        partitions_checked, incomplete, incomplete_details = _completeness(
+            db, names, tables
+        )
         prices = {}
         events = set()
         providers = collections.defaultdict(set)
@@ -284,7 +316,11 @@ def audit(day, provider, include_sources=False):
             archive_us_entries=len(symbols),
             symbols_with_prices=sum(bool(d["last_price"]) for d in details),
             partitions_checked=partitions_checked,
+            # Count kept for compatibility; details + complete carry
+            # the same list shape the market/bundle routes report.
             incomplete_partitions=incomplete,
+            incomplete_partition_details=incomplete_details,
+            complete=incomplete == 0,
             **{
                 k: sum(r[k] for r in details)
                 for k in (
@@ -388,6 +424,10 @@ def coverage_report(day, provider="combined", env=None):
         "stale": summary["stale"],
         "stale_source": summary["stale_source"],
         "incomplete_partitions": summary["incomplete_partitions"],
+        "incomplete_partition_details": summary[
+            "incomplete_partition_details"
+        ],
+        "complete": summary["complete"],
         "live_collect": {
             "attempted": False,
             "blocked": bool(status["live_collect_blockers"]),

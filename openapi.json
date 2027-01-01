@@ -3,7 +3,7 @@
   "info": {
     "title": "US Equity Data API",
     "description": "Read-only US equity reference, filings and market data with per-response provenance (source_url/sources, retrieved_at, freshness, completeness, content hash).\n\nProvider pinning: market reads require an explicit provider parameter; there is no silent default. provider=combined is an explicit opt-in merge of the providers listed in providers_included, with each row keeping its own provider; rows are never silently merged or deduplicated across providers. Incomplete partitions are rejected by default with 409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to receive the rows flagged complete=false instead.\n\nCIK-first contract: /v1/companies/{cik}/... mirrors the symbol routes (facts, submissions, profile, prices, corporate-actions, filings, bundle); /v1/companies is the paginated directory. Symbol routes include the resolved CIK and instrument_id. An ambiguous symbol/share class is 409 AMBIGUOUS_SYMBOL with a candidates list, never a silent pick. Price rows are identity-joined from directory/listings (currency, exchange_mic, instrument_id, share_class, cik); unenrichable rows carry identity_complete=false with identity_missing_reason and are never relabelled.\n\nLicence scope: academic purposes, not production. usage_scope=academic by default (allowed: academic, research, internal); live_use_allowed=false and valuation_eligible=false in every response. No production use is claimed or granted. Academic, research or internal use only. Not for live trading, valuation, display or redistribution; valuation_eligible is always false, live_use_allowed is always false, and no display rights are granted by this API. The source's own licence terms govern any further use; supervisor or institutional permission to collect does not override source terms.",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/healthz": {
@@ -1228,6 +1228,7 @@
                 "massive",
                 "apple",
                 "dolt",
+                "twelvedata",
                 "combined"
               ],
               "type": "string",
@@ -1368,6 +1369,7 @@
                 "massive",
                 "apple",
                 "dolt",
+                "twelvedata",
                 "combined"
               ],
               "type": "string",
@@ -1519,6 +1521,7 @@
                 "massive",
                 "apple",
                 "dolt",
+                "twelvedata",
                 "combined"
               ],
               "type": "string",
@@ -2416,6 +2419,7 @@
                 "massive",
                 "apple",
                 "dolt",
+                "twelvedata",
                 "combined"
               ],
               "type": "string",
@@ -2606,6 +2610,7 @@
                 "massive",
                 "apple",
                 "dolt",
+                "twelvedata",
                 "combined"
               ],
               "type": "string",
@@ -2972,6 +2977,7 @@
                     "massive",
                     "apple",
                     "dolt",
+                    "twelvedata",
                     "combined"
                   ],
                   "type": "string"

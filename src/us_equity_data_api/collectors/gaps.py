@@ -27,7 +27,10 @@ from us_equity_data_api.refresh import writer_lock
 from us_equity_data_api.collectors.universe import audit, csv_safe
 
 MAX_ROWS = 200_000
-SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.$\-/]{0,23}$")
+# Same symbology suffix alphabet as collectors.sources
+# LISTING_SYMBOL_RE; first character alphanumeric so a symbol is
+# never formula-leading.
+SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.$\-/+=^#%*@!:'~]{0,23}$")
 HEADER = ["Date", "Symbol", "ShortVolume", "ShortExemptVolume",
           "TotalVolume", "Market"]
 
@@ -51,30 +54,73 @@ def parse_volume(key, raw):
     if len(raw) > 64 * 1024 * 1024:
         raise ValueError("oversize FINRA file")
     lines = raw.decode("utf-8-sig").splitlines()
-    if len(lines) < 3 or not lines[-1].isdigit() or int(lines[-1]) != len(lines) - 2:
+    # Trailing blank lines are not data; the trailer count is
+    # still required and still checked against the data rows.
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) < 2 or not lines[-1].strip().isdigit():
         raise ValueError("FINRA trailer count mismatch")
-    if len(lines) - 2 > MAX_ROWS:
+    # Blank lines between rows carry no evidence; skip them but
+    # keep each row's true one-based file line for the receipt.
+    data_lines = [
+        (number, line)
+        for number, line in enumerate(lines[1:-1], 2)
+        if line.strip()
+    ]
+    if int(lines[-1].strip()) != len(data_lines):
+        raise ValueError("FINRA trailer count mismatch")
+    if len(data_lines) > MAX_ROWS:
         raise ValueError("too many FINRA rows")
-    reader = csv.DictReader(lines[:-1], delimiter="|")
-    if reader.fieldnames != HEADER:
+    # Header names may be padded and columns may be reordered;
+    # the column set must still match exactly (no missing,
+    # extra, or duplicated column).
+    header = [name.strip() for name in lines[0].split("|")]
+    if sorted(header) != sorted(HEADER):
         raise ValueError("FINRA header mismatch")
-    found = set()
+    reader = csv.DictReader(
+        [line for _, line in data_lines],
+        fieldnames=header,
+        delimiter="|",
+    )
+    found = {}
     result = []
-    for i, row in enumerate(reader, 2):
+    for (i, _line), row in zip(data_lines, reader, strict=True):
         if row.get(None) or any(v is None for v in row.values()):
             raise ValueError("extra or missing FINRA columns")
-        t = row["Symbol"]
+        t = (row["Symbol"] or "").strip()
         v = _volume(row["TotalVolume"], "TotalVolume")
-        _volume(row["ShortVolume"], "ShortVolume")
-        _volume(row["ShortExemptVolume"], "ShortExemptVolume")
+        short = _volume(row["ShortVolume"], "ShortVolume")
+        exempt = _volume(row["ShortExemptVolume"], "ShortExemptVolume")
+        market = (row["Market"] or "").strip()
+        # In the consolidated CNMS file Market lists every
+        # reporting facility, comma-joined ("B,Q,N"); a single
+        # code is the one-facility case. An empty Market means
+        # the facility was not reported: the volume evidence
+        # stands, facilities stays empty, never invented.
+        facilities = (
+            [token.strip() for token in market.split(",")]
+            if market
+            else []
+        )
         if (
-            row["Date"] != expected
-            or not SYMBOL_RE.fullmatch(t or "")
-            or t in found
-            or not re.fullmatch(r"[A-Za-z0-9]{1,8}", row["Market"] or "")
+            (row["Date"] or "").strip() != expected
+            or not SYMBOL_RE.fullmatch(t)
+            or any(
+                not re.fullmatch(r"[A-Za-z0-9]{1,8}", token)
+                for token in facilities
+            )
+            or len(set(facilities)) != len(facilities)
         ):
             raise ValueError("invalid FINRA row")
-        found.add(t)
+        identity = (short, exempt, v, market)
+        if t in found:
+            # Exact duplicate: same evidence twice, keep the
+            # first line. A conflicting second row for one
+            # symbol is ambiguous and stays rejected.
+            if found[t] == identity:
+                continue
+            raise ValueError("invalid FINRA row")
+        found[t] = identity
         result.append(
             {
                 "symbol": t,
@@ -87,7 +133,7 @@ def parse_volume(key, raw):
                 "volume": str(v),
                 "volume_integral": v == v.to_integral_value(),
                 "line": i,
-                "facilities": row["Market"],
+                "facilities": market,
             }
         )
     return result
@@ -248,6 +294,16 @@ def investigate(day):
     )
     return {
         "session": key,
+        # Partition completeness from the underlying audit, so a gap
+        # report over incomplete partitions never reads complete
+        # just because every listing happened to be priced.
+        "complete": summary.get(
+            "complete", not summary.get("incomplete_partitions")
+        ),
+        "incomplete_partitions": summary.get("incomplete_partitions", 0),
+        "incomplete_partition_details": summary.get(
+            "incomplete_partition_details", []
+        ),
         "universe_total": summary.get("universe_total", len(rows)),
         "covered": summary.get("covered"),
         "missing": len(details),

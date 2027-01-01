@@ -226,7 +226,9 @@ def _attribution(rows):
     return providers, attributions
 
 
-ProviderParam = Literal["archive", "massive", "apple", "dolt", "combined"]
+ProviderParam = Literal[
+    "archive", "massive", "apple", "dolt", "twelvedata", "combined"
+]
 PROVIDER_DESCRIPTION = (
     "Required, pinned explicitly: no provider is chosen silently. "
     "combined is an explicit opt-in merge of providers_included "
@@ -1161,8 +1163,11 @@ def _identity_summary(rows, index):
     dict_rows = [r for r in rows if isinstance(r, dict)]
     incomplete = sum(1 for r in dict_rows if not r.get("identity_complete"))
     return {
+        # Page-scoped, unlike partition completeness which covers
+        # the whole query; the scope says so explicitly.
         "identity_complete": bool(dict_rows) and incomplete == 0,
         "identity_incomplete_count": incomplete,
+        "identity_summary_scope": "returned_page",
         "identity_provenance": index["provenance"],
     }
 
@@ -2807,7 +2812,15 @@ def universe(
         complete = incomplete == 0
     else:
         complete = not incomplete
-    _reject_incomplete(complete, incomplete, include_incomplete)
+    # The audit reports a count plus per-partition details; the 409
+    # detail and the completeness block carry the list shape every
+    # other market route uses, while the top-level count is kept.
+    incomplete_details = summary.get("incomplete_partition_details")
+    if not isinstance(incomplete_details, list):
+        incomplete_details = (
+            incomplete if isinstance(incomplete, list) else []
+        )
+    _reject_incomplete(complete, incomplete_details, include_incomplete)
     index = _identity_index()
     page = []
     for row in rows[offset : offset + limit]:
@@ -2859,6 +2872,7 @@ def universe(
         "offset": offset,
         "complete": complete,
         "incomplete_partitions": incomplete,
+        "incomplete_partition_details": incomplete_details,
         "rows": page,
         **_identity_summary(page, index),
         **_envelope(
@@ -2866,7 +2880,7 @@ def universe(
             retrieved_at=freshness.get("last_success"),
             freshness=freshness,
             complete=complete,
-            incomplete_partitions=incomplete if isinstance(incomplete, list) else [],
+            incomplete_partitions=incomplete_details,
             completeness_reason=(
                 None if complete else "incomplete partitions; see summary"
             ),
@@ -3300,6 +3314,7 @@ def session_rows(
                                 "kind": kind,
                                 "partition": part,
                                 "rejected": entry.get("rejected", 0),
+                                "reason": "partition_incomplete",
                             }
                         ]
                 elif "complete" in result:
@@ -3328,9 +3343,21 @@ def session_rows(
         ).fetchone()[0]
         if count != n:
             raise HTTPException(503, "EVIDENCE_MISMATCH")
+        batch_columns = {
+            r[1] for r in db.execute("PRAGMA table_info(batches)")
+        }
+        normalizer_expr = (
+            "b.normalizer" if "normalizer" in batch_columns else "NULL"
+        )
+        revision_expr = (
+            "b.source_revision"
+            if "source_revision" in batch_columns
+            else "NULL"
+        )
         page = db.execute(
-            """SELECT o.payload, COALESCE(v.source, b.source), b.digest, b.observed,
-                      o.provider, o.partition, o.kind, o.symbol, o.day
+            f"""SELECT o.payload, COALESCE(v.source, b.source), b.digest, b.observed,
+                      o.provider, o.partition, o.kind, o.symbol, o.day,
+                      {normalizer_expr}, {revision_expr}
                FROM observations o
                JOIN batches b USING(provider,kind,partition)
                LEFT JOIN versions v ON v.digest = b.digest
@@ -3341,7 +3368,12 @@ def session_rows(
         records = []
         for row in page:
             try:
-                record = provenance.market_record(row[:7])
+                # Per-row completeness is the partition status, so an
+                # opted-in incomplete partition flags every row, not
+                # just the envelope.
+                record = provenance.market_record(
+                    (*row[:7], row[9], complete, row[10])
+                )
             except (ValueError, KeyError, TypeError):
                 raise HTTPException(503, "EVIDENCE_MISMATCH")
             in_partition = row[8] == day if kind == "prices" else row[8][:7] == part
@@ -3432,6 +3464,20 @@ def session_gaps(
     report["limit"] = limit
     report["offset"] = offset
     unpriced = report.get("unpriced")
+    incomplete_details = report.get("incomplete_partition_details")
+    if not isinstance(incomplete_details, list):
+        incomplete_details = []
+    incomplete_count = report.get("incomplete_partitions")
+    partitions_complete = (
+        not incomplete_details
+        and not (isinstance(incomplete_count, int) and incomplete_count)
+        and report.get("complete") is not False
+    )
+    gaps_complete = (
+        (unpriced == 0 and partitions_complete)
+        if isinstance(unpriced, int)
+        else None
+    )
     for field, value in _envelope(
         source_url=report.get("activity_source"),
         retrieved_at=None,
@@ -3439,10 +3485,14 @@ def session_gaps(
             "gap report does not carry a retrieval time; see "
             "activity receipt for source provenance"
         ),
-        complete=(unpriced == 0) if isinstance(unpriced, int) else None,
+        complete=gaps_complete,
+        incomplete_partitions=incomplete_details,
         completeness_reason=(
             None
-            if unpriced == 0
+            if gaps_complete
+            else "incomplete partitions present; see "
+            "incomplete_partition_details"
+            if not partitions_complete
             else "unpriced listings reported; no price is inferred"
         ),
         content_sha256=report.get("activity_digest")
@@ -3792,6 +3842,7 @@ def _bundle_section(
     *,
     complete,
     completeness_reason=None,
+    incomplete_partitions=None,
     sources=None,
     retrieved_at=None,
     freshness=None,
@@ -3804,7 +3855,7 @@ def _bundle_section(
     return {
         "data": data,
         "completeness": completeness_fields(
-            complete, reason=completeness_reason
+            complete, incomplete_partitions, completeness_reason
         ),
         "freshness": freshness,
         "stale": freshness.get("stale"),
@@ -3991,9 +4042,20 @@ def _bundle_market_summary(tickers, kind, provider):
             sources.update(entry_sources)
             if observed:
                 retrieved.append(observed)
+            entry_partitions = sorted(
+                r[0]
+                for r in db.execute(
+                    f"""SELECT DISTINCT o.partition FROM observations o
+                        JOIN batches b USING(provider,kind,partition)
+                        WHERE {clause} AND o.symbol=? AND o.provider=?
+                        AND o.kind=?""",
+                    (*params, symbol, prov, obs_kind),
+                )
+            )
             entry = {
                 "symbol": symbol,
                 "provider": prov,
+                "provider_missing_reason": None,
                 "kind": obs_kind,
                 "count": count,
                 "first_date": first,
@@ -4003,9 +4065,22 @@ def _bundle_market_summary(tickers, kind, provider):
                 "retrieved_at": observed,
                 "sources": entry_sources,
                 "missing_reason": None,
+                "_partitions": entry_partitions,
             }
             if kind == "prices":
+                # Summary rows are price rows for provenance: provider
+                # plus the provider's adjustment-basis stamp, exactly
+                # as on served price rows.
+                try:
+                    entry.update(market.adjustment_basis_for(prov))
+                except ValueError:
+                    entry.update(market.adjustment_basis_for(None))
                 entry.update(market.price_freshness(last))
+            else:
+                entry["adjustment_basis"] = None
+                entry["adjustment_basis_missing_reason"] = (
+                    "not_a_price_row"
+                )
             entries.append(entry)
         partition_keys = sorted(
             {
@@ -4020,6 +4095,7 @@ def _bundle_market_summary(tickers, kind, provider):
         )
         incomplete = []
         unverified = []
+        status = {}
         check = getattr(provenance, "check_partitions", None)
         if callable(check) and partition_keys:
             status = check(db, partition_keys)
@@ -4031,7 +4107,13 @@ def _bundle_market_summary(tickers, kind, provider):
                     and entry.get("digest_match")
                 ):
                     unverified.append(
-                        {"provider": key[0], "kind": key[1], "partition": key[2]}
+                        {
+                            "provider": key[0],
+                            "kind": key[1],
+                            "partition": key[2],
+                            "rejected": entry.get("rejected", 0),
+                            "reason": "partition_unverified",
+                        }
                     )
                 elif not entry.get("complete", True):
                     incomplete.append(
@@ -4040,8 +4122,20 @@ def _bundle_market_summary(tickers, kind, provider):
                             "kind": key[1],
                             "partition": key[2],
                             "rejected": entry.get("rejected", 0),
+                            "reason": "partition_incomplete",
                         }
                     )
+        for entry in entries:
+            partitions = entry.pop("_partitions", [])
+            entry_incomplete = [
+                item
+                for item in incomplete + unverified
+                if item["provider"] == entry["provider"]
+                and item["kind"] == entry["kind"]
+                and item["partition"] in partitions
+            ]
+            entry["complete"] = bool(partitions) and not entry_incomplete
+            entry["incomplete_partitions"] = entry_incomplete
     last_date = max(
         (e["last_date"] for e in entries if e["last_date"]), default=None
     )
@@ -4083,6 +4177,7 @@ def _bundle_market_summary(tickers, kind, provider):
         },
         complete=bool(entries) and not incomplete and not unverified,
         completeness_reason=missing_reason,
+        incomplete_partitions=incomplete + unverified,
         sources=sorted(sources),
         retrieved_at=max(retrieved) if retrieved else None,
         freshness=freshness,
@@ -4611,6 +4706,13 @@ def company_bundle(
         for name, section in sections.items()
         if not section["completeness"]["complete"]
     )
+    incomplete_partitions = [
+        partition
+        for section in sections.values()
+        for partition in section["completeness"].get(
+            "incomplete_partitions", []
+        )
+    ]
     all_sources = sorted(
         {
             source
@@ -4642,6 +4744,7 @@ def company_bundle(
                 "per-section freshness included"
             ),
             complete=not incomplete_sections,
+            incomplete_partitions=incomplete_partitions,
             completeness_reason=(
                 None
                 if not incomplete_sections

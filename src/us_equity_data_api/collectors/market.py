@@ -577,19 +577,45 @@ def normalized_checksum(rows):
     return hashlib.sha256(json.dumps(values).encode()).hexdigest(), len(values)
 
 
+def _price_rows_identity_incomplete(kind, rows):
+    """True when any price row lacks currency/MIC/share class."""
+    return kind == "prices" and any(
+        not isinstance(row, dict)
+        or not identity_completeness(row)["identity_complete"]
+        for row in rows
+    )
+
+
 def certify(db, key, digest, rows, complete=True, rejected=0):
     """Record digest + normalized checksum for one partition.
 
     complete=False (or a non-zero rejected count) marks the partition
-    incomplete: readers serve it only with that flag visible.
+    incomplete: readers serve it only with that flag visible. A
+    partition already certified incomplete is never upgraded back to
+    complete while its price rows are still identity-incomplete
+    (the identity-backfill downgrade): recertification and re-put
+    must not silently undo it. Identity-complete rows, or a first
+    certification, are unaffected.
     """
+    if isinstance(rejected, bool) or not isinstance(rejected, int) \
+            or rejected < 0:
+        raise ValueError("rejected must be a non-negative integer")
     migrate_columns(
         db,
         "verified_batches",
         {"complete": "INTEGER DEFAULT 1", "rejected": "INTEGER DEFAULT 0"},
     )
+    rows = list(rows)
     checksum, count = normalized_checksum(rows)
     is_complete = bool(complete) and not rejected
+    if is_complete and _price_rows_identity_incomplete(key[1], rows):
+        prior = db.execute(
+            "SELECT complete FROM verified_batches "
+            "WHERE provider=? AND kind=? AND partition=?",
+            key,
+        ).fetchone()
+        if prior is not None and not prior[0]:
+            is_complete = False
     db.execute(
         "INSERT OR REPLACE INTO verified_batches"
         "(provider,kind,partition,digest,normalized,n,complete,rejected) "
@@ -752,6 +778,24 @@ def price_revision_history(provider, symbol, day, db=None):
     finally:
         if own:
             db.close()
+    def stamped_row(payload):
+        # Served copy only; the stored payload is untouched. Every
+        # price row carries its provider and a canonical basis.
+        row = json.loads(payload)
+        if isinstance(row, dict):
+            row = {**row, "provider": provider}
+            if row.get("adjustment_basis") not in ADJUSTMENT_BASES:
+                try:
+                    row.update(adjustment_basis_for(provider,
+                                                    row.get("basis")))
+                except ValueError:
+                    try:
+                        row.update(adjustment_basis_for(None,
+                                                        row.get("basis")))
+                    except ValueError:
+                        row.update(adjustment_basis_for(None))
+        return row
+
     return [
         {
             "provider": provider,
@@ -759,7 +803,7 @@ def price_revision_history(provider, symbol, day, db=None):
             "date": day,
             "revision": revision,
             "partition": partition,
-            "row": json.loads(payload),
+            "row": stamped_row(payload),
             "payload_sha256": payload_sha256,
             "source_url": source,
             "source_digest": source_digest,
@@ -815,6 +859,18 @@ def put(
                 "WHERE provider=? AND kind=? AND partition=?",
                 key,
             ).fetchone()
+            # Capture the prior certification before the deletes below
+            # fire the invalidate triggers: an identity-incomplete
+            # downgrade survives a re-put of identity-incomplete rows
+            # (see certify).
+            if is_complete and _price_rows_identity_incomplete(kind, rows):
+                prior = db.execute(
+                    "SELECT complete FROM verified_batches "
+                    "WHERE provider=? AND kind=? AND partition=?",
+                    key,
+                ).fetchone()
+                if prior is not None and not prior[0]:
+                    is_complete = False
             old_price_rows = []
             if kind == "prices":
                 old_price_rows = [
@@ -1082,8 +1138,17 @@ def enrich_price_row(row, listing=None, provider=None, exchange=None,
         out.get("cik_reason") or "issuer_cik_not_stated_by_source"
     )
     if out.get("adjustment_basis") not in ADJUSTMENT_BASES:
-        out.update(adjustment_basis_for(provider or out.get("provider"),
-                                        out.get("basis")))
+        try:
+            out.update(adjustment_basis_for(
+                provider or out.get("provider"), out.get("basis")))
+        except ValueError:
+            # A legacy row naming an unregistered provider (or a basis
+            # contradicting it) still gets an honest unknown stamp;
+            # enrichment must not fail the identity join over it.
+            try:
+                out.update(adjustment_basis_for(None, out.get("basis")))
+            except ValueError:
+                out.update(adjustment_basis_for(None))
     if out.get("open") is None:
         out["open_null_reason"] = out.get("open_null_reason") or (
             "open_not_reported_by_source"
@@ -1422,10 +1487,24 @@ def corporate_actions(cik=None, instrument_id=None, symbol=None,
                 "USING(provider,kind,partition)"
                 if "verified_batches" in tables else ""
             )
-            complete_expr = "v.complete" if verified_join else "NULL"
+            verified_columns = (
+                {r[1] for r in db.execute(
+                    "PRAGMA table_info(verified_batches)")}
+                if verified_join else set()
+            )
+            complete_expr = (
+                "v.complete" if "complete" in verified_columns else "NULL"
+            )
+            rejected_expr = (
+                "v.rejected" if "rejected" in verified_columns else "NULL"
+            )
+            verified_digest_expr = (
+                "v.digest" if "digest" in verified_columns else "NULL"
+            )
             for row in db.execute(
                 f"""SELECT o.payload,o.provider,o.kind,o.partition,
-                    b.source,b.digest,b.observed,{complete_expr}
+                    b.source,b.digest,b.observed,{complete_expr},
+                    {rejected_expr},{verified_digest_expr}
                     FROM observations o
                     JOIN batches b USING(provider,kind,partition)
                     {verified_join}
@@ -1461,8 +1540,14 @@ def corporate_actions(cik=None, instrument_id=None, symbol=None,
                     source_url=row[4],
                     source_digest=row[5],
                     observed_at=row[6],
+                    # Same reading as check_partitions: unverified
+                    # is unknown (None), a legacy NULL flag defaults
+                    # complete, rejected rows make it incomplete.
                     partition_complete=(
-                        None if row[7] is None else bool(row[7])
+                        None
+                        if row[9] is None or row[9] != row[5]
+                        else bool(row[7] is None or row[7])
+                        and not (row[8] or 0)
                     ),
                 )
                 actions.append(action)

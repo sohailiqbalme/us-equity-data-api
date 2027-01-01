@@ -41,7 +41,16 @@ MAX_FEED_ITEMS = 10_000
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.$-]{0,23}$")
 # Exchange directories legitimately contain test/warrant symbols with a
 # wider alphabet; still length-capped and never formula-leading.
-LISTING_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.$\-/]{0,23}$")
+# Suffix characters cover the documented symbology conventions
+# (Nasdaq integrated / Cboe): + warrants, = units, ^ rights,
+# # when-issued, % convertible, @ partial-paid, ! emerging,
+# * called, : miscellaneous, ' class variant, ~ test, $ preferred /
+# when-distributed, . class, - preferred, / FINRA suffix separator.
+# The first character stays alphanumeric, so a symbol can never be
+# spreadsheet-formula-leading.
+LISTING_SYMBOL_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9.$\-/+=^#%*@!:'~]{0,23}$"
+)
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _NUMBER_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -192,7 +201,13 @@ def _json(raw):
 def listings(raw):
     raw = _check_raw(raw)
     lines = raw.decode("utf-8-sig").splitlines()
-    if not lines or not lines[-1].startswith("File Creation Time:"):
+    # Trailing blank lines (a re-saved snapshot easily gains one)
+    # are not data; the trailer is still required after them.
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines or not lines[-1].lstrip().startswith(
+        "File Creation Time:"
+    ):
         raise ValueError("truncated directory")
     if len(lines) > MAX_LISTINGS + 2:
         raise ValueError("too many listing rows")
@@ -200,28 +215,55 @@ def listings(raw):
         lines[-1].split("|")[0].split(":", 1)[1], "source_created", 64
     )
     reader = csv.DictReader(lines[:-1], delimiter="|")
-    if not reader.fieldnames or "Test Issue" not in reader.fieldnames:
+    if not reader.fieldnames:
+        raise ValueError("invalid directory header")
+    # Header names may be padded ("Symbol | Security Name | ...");
+    # duplicates are ambiguous because DictReader would silently
+    # overwrite the earlier column.
+    reader.fieldnames = [name.strip() for name in reader.fieldnames]
+    if (
+        "Test Issue" not in reader.fieldnames
+        or len(set(reader.fieldnames)) != len(reader.fieldnames)
+    ):
         raise ValueError("invalid directory header")
     result = []
     for row in reader:
         if row.get(None):
             raise ValueError("extra listing columns")
-        if row["Test Issue"] != "N":
+        # Padded/lowercase flags are the same flag; anything that
+        # is not an explicit "N" (test issue, blank, short row)
+        # stays excluded.
+        if (row.get("Test Issue") or "").strip().upper() != "N":
             continue
         symbol = row.get("Symbol") or row.get("ACT Symbol")
         symbol = _text(symbol, "symbol", 24)
         if not LISTING_SYMBOL_RE.fullmatch(symbol):
             raise ValueError("invalid listing symbol")
-        exchange = _text(row.get("Exchange") or "Q", "exchange_code", 8)
-        if not re.fullmatch(r"[A-Za-z0-9]+", exchange):
+        # nasdaqlisted has no Exchange column: Nasdaq is the file's
+        # own venue ("Q"). otherlisted states Exchange per row; a
+        # blank there is unknown, never relabelled Nasdaq.
+        if "Exchange" in reader.fieldnames:
+            exchange = _text(
+                row.get("Exchange"), "exchange_code", 8, required=False
+            )
+        else:
+            exchange = "Q"
+        if exchange is not None and not re.fullmatch(
+            r"[A-Za-z0-9]+", exchange
+        ):
             raise ValueError("invalid exchange code")
-        etf = row.get("ETF")
-        if etf not in ("Y", "N", None, ""):
+        etf = (row.get("ETF") or "").strip().upper()
+        if etf not in ("Y", "N", ""):
             raise ValueError("invalid ETF flag")
         result.append(
             {
                 "symbol": symbol,
-                "name": _text(row.get("Security Name"), "name", 512),
+                # A missing name stays null, never invented and
+                # never a reason to reject the whole directory.
+                "name": _text(
+                    row.get("Security Name"), "name", 2048,
+                    required=False,
+                ),
                 "exchange_code": exchange,
                 "etf": etf == "Y",
                 "source_created": created,
@@ -625,18 +667,38 @@ def _fed(raw):
     for item in items:
         title = item.findtext("title")
         link = item.findtext("link")
-        if not title or not link:
+        # Whitespace-only is missing, exactly like an absent
+        # element: the item carries no evidence and is skipped
+        # instead of rejecting the whole feed.
+        if not (title or "").strip() or not (link or "").strip():
             continue
-        published = item.findtext("pubDate")
+        link = link.strip()
+        # Relative links resolve against the feed's own host;
+        # the host allowlist in _url still decides, so a
+        # protocol-relative foreign link stays rejected.
+        if link.startswith("//"):
+            link = "https:" + link
+        elif link.startswith("/"):
+            link = "https://www.federalreserve.gov" + link
+        published = (item.findtext("pubDate") or "").strip() or None
         if published:
-            parsed = parsedate_to_datetime(published)
+            try:
+                parsed = parsedate_to_datetime(published)
+            except (TypeError, ValueError):
+                parsed = None
             if parsed is None:
-                raise ValueError("invalid news date")
+                # ISO 8601 is the other date shape feeds use.
+                try:
+                    parsed = datetime.fromisoformat(
+                        published.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    raise ValueError("invalid news date") from None
             published = parsed.isoformat()
         rows.append(
             {
-                "headline": _text(title, "headline", 1024),
-                "url": _url(link.strip(), hosts={"federalreserve.gov"}),
+                "headline": _text(title, "headline", 4096),
+                "url": _url(link, hosts={"federalreserve.gov"}),
                 "published": published,
             }
         )
@@ -702,7 +764,8 @@ def _funds(obj):
         or not fields
         or len(fields) > 32
         or not all(
-            isinstance(f, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", f)
+            isinstance(f, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", f)
             for f in fields
         )
         or len(set(fields)) != len(fields)
@@ -718,7 +781,7 @@ def _funds(obj):
         record = dict(zip(fields, entry, strict=True))
         for name, value in record.items():
             if isinstance(value, str):
-                record[name] = _text(value, name, 512, required=False)
+                record[name] = _text(value, name, 2048, required=False)
             elif value is not None and (
                 isinstance(value, bool) or not isinstance(value, (int, float))
             ):
@@ -727,6 +790,10 @@ def _funds(obj):
                 _decimal(value, name)
         if "cik" in record and record["cik"] is not None:
             cik = record["cik"]
+            # A re-serialised snapshot can carry an integral CIK
+            # as 2110.0; that is the same CIK, not a new one.
+            if isinstance(cik, float) and cik.is_integer():
+                cik = record["cik"] = int(cik)
             if not (
                 (isinstance(cik, int) and 0 < cik <= 9_999_999_999)
                 or (isinstance(cik, str) and cik.isdigit())
@@ -736,8 +803,11 @@ def _funds(obj):
         if symbol is not None and not LISTING_SYMBOL_RE.fullmatch(symbol):
             raise ValueError("invalid fund symbol")
         identity = tuple(record.get(f) for f in fields)
+        # An exact duplicate row is the same evidence twice;
+        # dedupe it instead of rejecting the whole file. Rows
+        # that merely share a class/symbol are kept as reported.
         if identity in seen:
-            raise ValueError("duplicate fund row")
+            continue
         seen.add(identity)
         rows.append(record)
     return rows
@@ -763,7 +833,7 @@ def _macro(key, obj):
     if not isinstance(data, list) or len(data) > MAX_ROWS:
         raise ValueError("invalid macro data")
     rows = []
-    seen = set()
+    seen = {}
     for row in data:
         if not isinstance(row, dict):
             raise ValueError("invalid macro row")
@@ -771,6 +841,10 @@ def _macro(key, obj):
         period = row.get("period")
         if isinstance(year, int) and not isinstance(year, bool):
             year = str(year)
+        if isinstance(year, str):
+            year = year.strip()
+        if isinstance(period, str):
+            period = period.strip().upper()
         if (
             not isinstance(year, str)
             or not re.fullmatch(r"\d{4}", year)
@@ -778,9 +852,6 @@ def _macro(key, obj):
             or not re.fullmatch(r"[A-Z]\d{2}", period)
         ):
             raise ValueError("invalid macro period")
-        if (year, period) in seen:
-            raise ValueError("duplicate macro period")
-        seen.add((year, period))
         cleaned = {}
         for name, value in row.items():
             if name == "footnotes":
@@ -790,12 +861,52 @@ def _macro(key, obj):
                     raise ValueError("invalid macro footnotes")
                 cleaned[name] = [
                     {
-                        k: _text(v, k, 512, required=False)
+                        k: _text(v, k, 2048, required=False)
                         for k, v in f.items()
                         if isinstance(k, str) and len(k) <= 32
                     }
                     for f in value
                 ]
+            elif name == "calculations":
+                # BLS net/percent changes, present when the
+                # caller asked for them: a bounded map of maps
+                # of numeric strings. A dash inside is the same
+                # not-published marker as a dash value.
+                if not isinstance(value, dict) or len(value) > 16:
+                    raise ValueError("invalid macro calculations")
+                calculations = {}
+                for kind, changes in value.items():
+                    if (
+                        not isinstance(kind, str)
+                        or len(kind) > 32
+                        or not isinstance(changes, dict)
+                        or len(changes) > 16
+                    ):
+                        raise ValueError("invalid macro calculations")
+                    cleaned_changes = {}
+                    for span, change in changes.items():
+                        if not isinstance(span, str) or len(span) > 32:
+                            raise ValueError(
+                                "invalid macro calculations"
+                            )
+                        if isinstance(change, str):
+                            change = change.strip()
+                            if change == "-":
+                                change = None
+                            else:
+                                _decimal(change, "calculations")
+                        elif change is not None and (
+                            isinstance(change, bool)
+                            or not isinstance(change, (int, float))
+                        ):
+                            raise ValueError(
+                                "invalid macro calculations"
+                            )
+                        elif isinstance(change, float):
+                            _decimal(change, "calculations")
+                        cleaned_changes[span] = change
+                    calculations[kind] = cleaned_changes
+                cleaned[name] = calculations
             elif isinstance(value, str):
                 cleaned[name] = _text(value, name, 512, required=False)
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -804,9 +915,30 @@ def _macro(key, obj):
                 cleaned[name] = None
             else:
                 raise ValueError("invalid macro value")
-        if "value" in cleaned and cleaned["value"] is not None:
+        cleaned["year"] = year
+        cleaned["period"] = period
+        if cleaned.get("value") == "-":
+            # BLS publishes a dash for a period it could not
+            # collect (e.g. October 2025 CPI during the lapse
+            # in appropriations, footnote X). That is missing
+            # data: null with a reason, never zero and never a
+            # reason to reject the whole series.
+            cleaned["value"] = None
+            cleaned["value_missing_reason"] = (
+                "not_published_by_source"
+            )
+        elif "value" in cleaned and cleaned["value"] is not None:
             _decimal(cleaned["value"], "value")
-        rows.append(dict(series=expected, **cleaned))
+        record = dict(series=expected, **cleaned)
+        # An exact duplicate period row is the same evidence
+        # twice; a conflicting one is ambiguous and stays
+        # rejected.
+        if (year, period) in seen:
+            if seen[year, period] == record:
+                continue
+            raise ValueError("duplicate macro period")
+        seen[year, period] = record
+        rows.append(record)
     return rows
 
 
