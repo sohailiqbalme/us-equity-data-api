@@ -10,6 +10,7 @@ import sys
 from datetime import date
 
 from ingest import connect, parse
+from market import classify_missing_price, instrument_identity
 from provenance import fingerprint, pointer, require, sha
 
 PROVIDERS = ("archive", "dolt", "apple", "massive", "combined")
@@ -32,7 +33,11 @@ def write_csv(rows, stream):
                             lineterminator="\n")
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: csv_safe(v) for k, v in row.items()})
+        writer.writerow({
+            k: csv_safe(json.dumps(v, sort_keys=True)
+                        if isinstance(v, (dict, list)) else v)
+            for k, v in row.items()
+        })
 
 
 def _connect_readonly():
@@ -178,12 +183,24 @@ def audit(day, provider, include_sources=False):
         prices = {}
         events = set()
         providers = collections.defaultdict(set)
+        # Explicit stale-source evidence: newest price date stored per
+        # checked provider (archive last-available date included), and
+        # per symbol/provider. Missing is never zero or a suspension.
+        source_last_available_dates = {}
+        last_by_provider = collections.defaultdict(dict)
         for name in names:
+            row = db.execute(
+                "SELECT max(day) FROM observations "
+                "WHERE provider=? AND kind='prices'",
+                (name,),
+            ).fetchone()
+            source_last_available_dates[name] = row[0] if row else None
             for symbol, last in db.execute(
                 "SELECT symbol,max(day) FROM observations WHERE provider=? AND kind='prices' AND day<=? GROUP BY symbol",
                 (name, day),
             ):
                 prices[symbol] = max(prices.get(symbol, ""), last)
+                last_by_provider[symbol][name] = last
                 if last == day:
                     providers[symbol].add(name)
             events.update(
@@ -193,6 +210,9 @@ def audit(day, provider, include_sources=False):
                     (name, day),
                 )
             )
+        source_last_available_date = max(
+            (d for d in source_last_available_dates.values() if d), default=None
+        )
         sources = [
             (k, t, d)
             for k, t, d in db.execute(
@@ -212,28 +232,45 @@ def audit(day, provider, include_sources=False):
         for r in listings:
             s = r["symbol"]
             match = len(directory[s]) == 1 and counts[s] == 1
-            details.append(
-                {
-                    "symbol": s,
-                    "venue": r["exchange_code"],
-                    "etf": r["etf"],
-                    "unique_sec_match": match,
-                    "facts_present": match and bool(directory[s] & facts),
-                    "archive_symbol": s in symbols,
-                    "last_price": prices.get(s),
-                    "price_on_date": prices.get(s) == day,
-                    "providers_on_date": sorted(providers[s]),
-                    "price_status": "observed"
-                    if prices.get(s) == day
-                    else ("older_only" if s in prices else "missing"),
-                    "any_event": s in events,
-                }
-            )
+            in_source = (s in symbols) if provider in ("archive", "combined") else None
+            detail = {
+                "symbol": s,
+                "venue": r["exchange_code"],
+                "etf": r["etf"],
+                "unique_sec_match": match,
+                "facts_present": match and bool(directory[s] & facts),
+                "archive_symbol": s in symbols,
+                # Legacy name: this is a date, not a price value.
+                "last_price": prices.get(s),
+                "last_price_date": prices.get(s),
+                "last_price_date_by_provider": dict(
+                    sorted(last_by_provider[s].items())
+                ),
+                "price_on_date": prices.get(s) == day,
+                "providers_on_date": sorted(providers[s]),
+                "price_status": "observed"
+                if prices.get(s) == day
+                else ("older_only" if s in prices else "missing"),
+                "missing_reason": classify_missing_price(
+                    day, prices.get(s), in_source, source_last_available_date
+                ),
+                "source_last_available_date": source_last_available_date,
+                "source_last_available_dates": dict(source_last_available_dates),
+                "any_event": s in events,
+            }
+            detail.update(instrument_identity(s, r["exchange_code"]))
+            details.append(detail)
         summary = dict(
             as_of=day,
             provider=provider,
             directory_timestamps=sorted({r["source_created"] for r in listings}),
-            scope="Non-test exchange directory rows including ETFs and non-common securities. Exact ticker comparison only.",
+            scope="Non-test exchange directory rows including ETFs and non-common securities. Exact ticker comparison only. A missing price is missing (see missing_reason), never zero and never by itself a suspension.",
+            source_last_available_date=source_last_available_date,
+            source_last_available_dates=dict(source_last_available_dates),
+            stale_source=bool(
+                source_last_available_date
+                and source_last_available_date < day
+            ),
             listings=len(details),
             distinct_symbols=len(counts),
             archive_us_entries=len(symbols),
@@ -253,6 +290,11 @@ def audit(day, provider, include_sources=False):
             },
         )
         summary["missing_session_prices"] = len(details) - summary["price_on_date"]
+        summary["missing_reason_counts"] = dict(
+            sorted(collections.Counter(
+                d["missing_reason"] for d in details if d["missing_reason"]
+            ).items())
+        )
         summary["all_data_verified"] = False
         summary["evidence"] = {
             "source_set_sha256": source_hash,

@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from ingest import connect, save
-from market import get
+from market import classify_missing_price, get, instrument_identity
 from provenance import fingerprint, require, sha, verified_read
 from refresh import writer_lock
 from universe import audit, csv_safe
@@ -72,7 +72,11 @@ def parse_volume(key, raw):
             {
                 "symbol": t,
                 "date": date.fromisoformat(key).isoformat(),
+                # FINRA reported volume may be fractional; it is kept
+                # as the exact reported decimal string, unlike price-bar
+                # volume which is an integer. Never rounded.
                 "volume": str(v),
+                "volume_integral": v == v.to_integral_value(),
                 "line": i,
                 "facilities": row["Market"],
             }
@@ -189,12 +193,30 @@ def investigate(day):
         counts[how] += 1
         if observed:
             counts["positive_volume"] += 1
-        details.append(
-            {
+        detail = {
                 "symbol": ticker,
                 "venue": row["venue"],
                 "etf": row["etf"],
+                # Missing price stays null: never zero, and missing
+                # alone never establishes a halt/suspension.
                 "price": None,
+                "price_status": row.get("price_status", "missing"),
+                "missing_reason": row.get("missing_reason")
+                or classify_missing_price(
+                    key,
+                    row.get("last_price_date", row.get("last_price")),
+                    row.get("archive_symbol"),
+                    summary.get("source_last_available_date"),
+                ),
+                "last_price_date": row.get(
+                    "last_price_date", row.get("last_price")
+                ),
+                "source_last_available_date": summary.get(
+                    "source_last_available_date"
+                ),
+                "source_last_available_dates": summary.get(
+                    "source_last_available_dates", {}
+                ),
                 "match": how,
                 "finra_symbol": r["symbol"] if r else None,
                 "positive_volume_observed": observed,
@@ -208,17 +230,27 @@ def investigate(day):
                     if i["dataset"] == "listings" and i["identity"] == "nasdaq"
                 ),
             }
-        )
+        detail.update(instrument_identity(ticker, row["venue"]))
+        details.append(detail)
     require(len(details) == summary["missing_session_prices"])
     return {
         "session": key,
         "unpriced": len(details),
         "counts": dict(counts),
+        "missing_reason_counts": dict(sorted(Counter(
+            d["missing_reason"] for d in details
+        ).items())),
+        "source_last_available_date": summary.get(
+            "source_last_available_date"
+        ),
+        "source_last_available_dates": summary.get(
+            "source_last_available_dates", {}
+        ),
         "coverage_evidence": summary["evidence"],
         "activity_source": volume["source"],
         "activity_digest": volume["source_sha256"],
         "result_sha256": fingerprint(details),
-        "scope": "FINRA reported volume only. No match cannot establish no trading. No price is inferred.",
+        "scope": "FINRA reported volume only. No match cannot establish no trading. No price is inferred; a missing price is null, never zero, and never by itself a suspension.",
         "data": details,
     }
 
@@ -230,7 +262,11 @@ def write_gap_csv(rows, stream):
                             lineterminator="\n")
     writer.writeheader()
     for row in rows:
-        writer.writerow({k: csv_safe(v) for k, v in row.items()})
+        writer.writerow({
+            k: csv_safe(json.dumps(v, sort_keys=True)
+                        if isinstance(v, (dict, list)) else v)
+            for k, v in row.items()
+        })
 
 
 if __name__ == "__main__":

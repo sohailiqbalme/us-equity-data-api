@@ -8,7 +8,7 @@ import time
 from datetime import date, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
-from market import MASS, bar, get, positive, put
+from market import MASS, action_identity, bar, get, positive, put
 from refresh import writer_lock
 
 MAX_PAGES = 100
@@ -64,7 +64,11 @@ def parse(kind, day, data):
                 raise ValueError("duplicate symbol")
             seen.add(t)
             rows.append(
-                bar(t, day, x["o"], x["h"], x["l"], x["c"], x["v"], "unadjusted")
+                bar(t, day, x.get("o"), x["h"], x["l"], x["c"], x["v"],
+                    "unadjusted", provider="massive",
+                    exchange=x.get("exchange") or x.get("mic"),
+                    currency=x.get("currency"),
+                    share_class=x.get("share_class"))
             )
         else:
             if x.get("execution_date" if kind == "splits" else "ex_dividend_date") != day:
@@ -94,7 +98,13 @@ def parse(kind, day, data):
                     type="dividend",
                     amount=positive(x["cash_amount"]),
                     currency=currency,
+                    currency_basis="stated_by_source",
+                    currency_reason=None,
                 )
+            r.update(action_identity(
+                ticker, x.get("exchange") or x.get("mic"),
+                r.get("currency"), r.get("currency_basis"),
+                x.get("share_class"), is_dividend=kind == "dividends"))
             identity = (kind, str(source_id))
             if identity in seen:
                 raise ValueError("duplicate event")

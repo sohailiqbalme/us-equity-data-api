@@ -95,9 +95,15 @@ def scan(years, path=None):
         if not isinstance(manifest, dict) or not manifest.get("symbols"):
             raise ValueError("invalid manifest")
         store("archive", "manifest", "US", URL, raw, [])
-        _, rows = audit(date.today().isoformat(), "archive")
+        summary, rows = audit(date.today().isoformat(), "archive")
+        print(
+            "archive source_last_available_date",
+            summary.get("source_last_available_date"),
+            flush=True,
+        )
         failures = []
-        symbols = sorted({r["symbol"] for r in rows if r["archive_symbol"]})
+        listings = {r["symbol"]: r for r in rows if r["archive_symbol"]}
+        symbols = sorted(listings)
         for t in symbols:
             if not SYMBOL_RE.fullmatch(t):
                 failures.append((t, None, "invalid symbol"))
@@ -109,12 +115,17 @@ def scan(years, path=None):
                 try:
                     raw = read(name)
                 except KeyError:
-                    failures.append((t, y, "absent"))
+                    # In the manifest but no partition in the zip:
+                    # missing, never zero/suspended.
+                    failures.append((t, y, "not_in_source"))
                     continue
                 try:
-                    archive(t, y, raw, store)
+                    archive(
+                        t, y, raw, store,
+                        listing={"exchange_code": listings[t].get("venue")},
+                    )
                 except (KeyError, ValueError, TypeError, ArithmeticError) as e:
-                    failures.append((t, y, str(e)[:80]))
+                    failures.append((t, y, "unknown: " + str(e)[:80]))
         print(
             "Checked",
             len(symbols),

@@ -4,6 +4,40 @@ Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
 ## Unreleased
 
+## 0.7.0 — 2027-01-01
+
+Contract-hardening release (10-issue fix list). Breaking changes:
+`provider` is now required on market/universe reads (422 if omitted);
+incomplete partitions are rejected with 409 unless
+`include_incomplete=true`; price `volume` is an integer, not a string.
+
+- Missing prices carry `missing_reason`
+  (not_in_source/stale_source/no_rows_in_range/unknown) and explicit
+  `source_last_available_date`; missing is never zero or suspended.
+- Price rows carry currency (+basis/reason), exchange MIC,
+  share class (null+reason when unstated, never inferred), and a
+  documented local instrument ID (not FIGI/ISIN/CUSIP).
+- `adjustment_basis` raw/adjusted/unknown stamped from source
+  metadata, never inferred; corporate-actions validation flags
+  split/dividend inconsistencies without correcting data.
+- `accuracy.py` cross-checks stored data against an independent
+  reference file (JSON+Markdown error report, tolerances, templates);
+  live SEC mode refuses without a real `DATA_USER_AGENT` contact.
+- Typed rows: `open` required or null + `open_null_reason`; integer
+  `volume` validated at ingest.
+- `provider=combined` only when explicitly requested, with
+  `providers_included` and per-row provider; no cross-provider dedup.
+- Licence fields on responses: `usage_scope` (research default;
+  academic/internal allowed), `display_rights` per source,
+  `valuation_eligible=false`, `live_use_allowed=false`.
+- `serve.py`: loopback default; non-loopback plain HTTP refused
+  unless TLS cert/key configured or reverse-proxy acknowledgement set.
+- New CIK-keyed filings contract `GET /v1/companies/{cik}/filings`
+  alongside symbol-keyed routes.
+- Provenance envelope on every data response: source URL(s),
+  retrieved_at, freshness, completeness, content hash, missing reason.
+
+
 ### Fixed
 
 - Filing history truncation: `filings.files` archived submissions

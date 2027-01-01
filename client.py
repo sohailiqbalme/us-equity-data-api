@@ -4,6 +4,15 @@ The bearer key is only ever sent to an https base URL, or to plain http
 on a loopback host for local development. Request paths must stay
 relative to /v1/ so a server-supplied value cannot redirect the key to
 another origin.
+
+Provider pinning: market reads require the caller to pin a provider
+explicitly; there is no default and "combined" is only read when the
+caller asks for it by name (or via the combined() helper, whose name
+is the explicit opt-in). Incomplete partitions are rejected by the
+server by default; include_incomplete=True opts into flagged rows.
+Responses carry usage_scope (research by default; academic/internal
+allowed), display_rights and valuation_eligible=false: no live,
+valuation, display or redistribution use is granted.
 """
 
 import json
@@ -17,6 +26,34 @@ MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 10000
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _TICKER = re.compile(r"[A-Za-z0-9.-]{1,24}")
+PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
+USAGE_SCOPES_ALLOWED = ("research", "academic", "internal")
+
+
+def _check_provider(provider):
+    if provider not in PROVIDERS:
+        raise ValueError(
+            "provider must be pinned explicitly to one of: "
+            + ", ".join(PROVIDERS)
+        )
+    return provider
+
+
+def _check_cik(cik):
+    if isinstance(cik, bool) or not str(cik).isdigit() or int(cik) == 0:
+        raise ValueError("cik must be a positive integer")
+    if len(str(cik)) > 10:
+        raise ValueError("cik must be at most 10 digits")
+    return str(cik).zfill(10)
+
+
+def _params(**values):
+    """Drop unset params; booleans only sent when true (server default)."""
+    return {
+        k: ("true" if v is True else v)
+        for k, v in values.items()
+        if v is not None and v is not False
+    }
 
 
 def _check_ticker(ticker):
@@ -105,7 +142,117 @@ class DataClient:
     def company_facts(self, ticker):
         return self.request("issuers/" + _check_ticker(ticker) + "/facts")
 
+    def company_filings(self, cik, form=None, limit=50, offset=0):
+        """Normalized filings by CIK (stable identity, unlike ticker)."""
+        return self.request(
+            "companies/" + _check_cik(cik) + "/filings",
+            **_params(form=form, limit=limit, offset=offset),
+        )
+
+    def market(self, ticker, provider, kind="prices", start=None, end=None,
+               limit=200, offset=0, include_incomplete=False):
+        """One page of market rows for a pinned provider (required).
+
+        provider="combined" is an explicit merge; the response lists
+        providers_included and each row keeps its own provider.
+        Incomplete partitions raise (server 409) unless
+        include_incomplete=True, which returns flagged rows.
+        """
+        _check_ticker(ticker)
+        _check_provider(provider)
+        if kind not in ("prices", "actions"):
+            raise ValueError("kind must be prices or actions")
+        page = self.request(
+            f"stocks/{ticker}/market/{kind}",
+            **_params(
+                provider=provider,
+                include_incomplete=include_incomplete,
+                start=start,
+                end=end,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+        if isinstance(page, dict):
+            if page.get("provider") != provider:
+                raise RuntimeError("provider echo mismatch")
+            if page.get("complete") is False and not include_incomplete:
+                raise RuntimeError(
+                    "incomplete partitions served without opt-in"
+                )
+        return page
+
+    def market_bars(self, ticker, provider, start=None, end=None,
+                    include_incomplete=False):
+        """Yield every price page for a pinned provider (required)."""
+        offset = 0
+        total = None
+        for _page_number in range(MAX_PAGES):
+            page = self.market(
+                ticker,
+                provider,
+                kind="prices",
+                start=start,
+                end=end,
+                limit=1000,
+                offset=offset,
+                include_incomplete=include_incomplete,
+            )
+            if not isinstance(page, dict) or not isinstance(
+                page.get("data"), list
+            ):
+                raise RuntimeError("malformed page")
+            if total is None:
+                total = page.get("total")
+            elif page.get("total") != total:
+                raise RuntimeError("snapshot changed, retry")
+            if not page["data"] and offset < (total or 0):
+                raise RuntimeError("empty page before reported total")
+            yield page
+            offset += len(page["data"])
+            if offset >= (total or 0):
+                return
+        raise RuntimeError("too many pages")
+
+    def combined(self, ticker, kind, start, end, limit=100, offset=0,
+                 include_incomplete=False):
+        """Explicit combined comparison groups (combined by name)."""
+        _check_ticker(ticker)
+        if kind not in ("prices", "actions"):
+            raise ValueError("kind must be prices or actions")
+        return self.request(
+            f"stocks/{ticker}/combined/{kind}",
+            **_params(
+                provider="combined",
+                include_incomplete=include_incomplete,
+                start=start,
+                end=end,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
+    def universe(self, session, provider, include_sources=False,
+                 include_incomplete=False, limit=100, offset=0):
+        """Session universe for a pinned provider (required)."""
+        _check_provider(provider)
+        return self.request(
+            f"universe/{session}",
+            **_params(
+                provider=provider,
+                include_sources=include_sources,
+                include_incomplete=include_incomplete,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
     def bars(self, ticker):
+        """Dataset-snapshot price pages (single stored snapshot).
+
+        This is not a provider market read; use market()/market_bars()
+        with an explicit pinned provider for provider data.
+        """
         _check_ticker(ticker)
         if ticker != ticker.upper():
             raise ValueError("ticker")

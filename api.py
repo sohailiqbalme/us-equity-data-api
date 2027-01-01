@@ -30,7 +30,20 @@ import ingest
 import market
 import provenance
 from market import ATTR
-from provenance import all_observations, fingerprint, receipt, sec_facts
+from provenance import (
+    NO_LIVE_USE_BOUNDARY,
+    USAGE_SCOPE_DEFAULT,
+    USAGE_SCOPES_ALLOWED,
+    all_observations,
+    completeness_fields,
+    display_rights_for,
+    fingerprint,
+    licence_fields,
+    providers_included,
+    receipt,
+    sec_facts,
+    surface_price_fields,
+)
 from provenance import verified_read as read
 from reconcile import reconcile
 from statement_facts import annual_cost_of_revenue_selections
@@ -92,7 +105,28 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="US Equity Data API", version="0.6.0", lifespan=lifespan)
+API_DESCRIPTION = (
+    "Read-only US equity reference, filings and market data with "
+    "per-response provenance (source_url/sources, retrieved_at, "
+    "freshness, completeness, content hash).\n\n"
+    "Provider pinning: market reads require an explicit provider "
+    "parameter; there is no silent default. provider=combined is an "
+    "explicit opt-in merge of the providers listed in "
+    "providers_included, with each row keeping its own provider; "
+    "rows are never silently merged or deduplicated across "
+    "providers. Incomplete partitions are rejected by default with "
+    "409 INCOMPLETE_PARTITIONS; pass include_incomplete=true to "
+    "receive the rows flagged complete=false instead.\n\n"
+    "Licence scope: usage_scope defaults to research (allowed: "
+    "research, academic, internal). " + NO_LIVE_USE_BOUNDARY
+)
+
+app = FastAPI(
+    title="US Equity Data API",
+    version="0.7.0",
+    description=API_DESCRIPTION,
+    lifespan=lifespan,
+)
 
 
 # --------------------------------------------------------------------------
@@ -176,6 +210,152 @@ def _attribution(rows):
     return providers, attributions
 
 
+ProviderParam = Literal["archive", "massive", "apple", "dolt", "combined"]
+PROVIDER_DESCRIPTION = (
+    "Required, pinned explicitly: no provider is chosen silently. "
+    "combined is an explicit opt-in merge of providers_included "
+    "(archive, dolt, apple, plus massive only when display "
+    "authorization is asserted); each row keeps its own provider "
+    "and rows are not deduplicated across providers."
+)
+INCLUDE_INCOMPLETE_DESCRIPTION = (
+    "Incomplete partitions are rejected by default (409 "
+    "INCOMPLETE_PARTITIONS). Set true to receive the rows anyway, "
+    "flagged complete=false with incomplete_partitions listed."
+)
+
+
+def _provider_semantics(provider):
+    if provider == "combined":
+        return (
+            "explicit combined read: rows from every provider in "
+            "providers_included, each row labelled with its own "
+            "provider; no cross-provider deduplication or selection"
+        )
+    return f"pinned single-provider read: only {provider} rows"
+
+
+def _reject_incomplete(complete, incomplete_partitions, include_incomplete):
+    """Incomplete-partition contract: reject unless explicitly opted in."""
+    if complete or include_incomplete:
+        return
+    raise HTTPException(
+        409,
+        {
+            "code": "INCOMPLETE_PARTITIONS",
+            "message": (
+                "one or more partitions matching this query are "
+                "incomplete; rows are withheld by default"
+            ),
+            "incomplete_partitions": incomplete_partitions,
+            "hint": (
+                "retry with include_incomplete=true to receive the "
+                "rows flagged complete=false"
+            ),
+        },
+    )
+
+
+def _unknown_freshness(reason):
+    return {
+        "status": "unknown",
+        "age_seconds": None,
+        "stale": None,
+        "max_age_seconds": None,
+        "last_success": None,
+        "reason": reason,
+    }
+
+
+def _enrich_doc(doc, kind, key=None, complete=None, completeness_reason=None):
+    """Add the provenance/licence envelope to a snapshot document."""
+    if not isinstance(doc, dict):
+        return doc
+    source = doc.get("source")
+    doc.setdefault("source_url", source)
+    doc.setdefault("sources", [source] if source else [])
+    doc.setdefault("content_sha256", doc.get("source_sha256"))
+    doc.setdefault("missing_reason", None)
+    doc.setdefault("source_last_available", doc.get("stored_at"))
+    if "freshness" not in doc:
+        doc["freshness"] = _freshness_block(
+            kind,
+            doc.get("stored_at"),
+            _job_status(kind, key) if key is not None else None,
+        )
+    doc["stale"] = doc["freshness"].get("stale")
+    if complete is not None or "completeness" not in doc:
+        doc["completeness"] = completeness_fields(
+            complete, reason=completeness_reason
+        )
+    for field, value in licence_fields(source).items():
+        doc.setdefault(field, value)
+    return doc
+
+
+def _envelope(
+    *,
+    source_url=None,
+    sources=None,
+    retrieved_at=None,
+    freshness=None,
+    complete=None,
+    incomplete_partitions=None,
+    completeness_reason=None,
+    content_sha256=None,
+    hash_scope=None,
+    missing_reason=None,
+    source_last_available=None,
+    provider=None,
+):
+    """Provenance/licence envelope fields shared by data responses."""
+    sources = sources if sources is not None else (
+        [source_url] if source_url else []
+    )
+    envelope = {
+        "source_url": source_url,
+        "sources": sources,
+        "retrieved_at": retrieved_at,
+        "retrieved_at_missing_reason": (
+            None if retrieved_at else "retrieval_time_not_recorded"
+        ),
+        "freshness": freshness or _unknown_freshness("not_recorded"),
+        "completeness": completeness_fields(
+            complete, incomplete_partitions, completeness_reason
+        ),
+        "content_sha256": content_sha256,
+        "missing_reason": missing_reason,
+        "source_last_available": source_last_available,
+        "source_last_available_missing_reason": (
+            None if source_last_available else "not_recorded_by_source"
+        ),
+        **licence_fields(source_url, provider),
+    }
+    if hash_scope:
+        envelope["content_hash_scope"] = hash_scope
+    envelope["stale"] = envelope["freshness"].get("stale")
+    return envelope
+
+
+def _row_sources(rows):
+    return sorted(
+        {
+            r.get("source_url") or r.get("source")
+            for r in rows
+            if isinstance(r, dict) and (r.get("source_url") or r.get("source"))
+        }
+    )
+
+
+def _max_stamp(rows, field="retrieved_at"):
+    stamps = [
+        r[field]
+        for r in rows
+        if isinstance(r, dict) and isinstance(r.get(field), str) and r[field]
+    ]
+    return max(stamps) if stamps else None
+
+
 def _observations(symbol, kind, start, end, provider, limit, offset):
     """Call core all_observations, normalising old/new return shapes.
 
@@ -199,11 +379,14 @@ def _observations(symbol, kind, start, end, provider, limit, offset):
         return rows, total, {
             "complete": bool(meta.get("complete", True)),
             "incomplete_partitions": meta.get("incomplete_partitions") or [],
+            "providers_included": meta.get("providers_included")
+            or providers_included(provider),
         }
     if isinstance(result, list):
         return result[offset : offset + limit], len(result), {
             "complete": True,
             "incomplete_partitions": [],
+            "providers_included": providers_included(provider),
         }
     raise HTTPException(503, "EVIDENCE_MISMATCH")
 
@@ -468,7 +651,30 @@ def ready():
             },
         )
     return JSONResponse(
-        {"ready": not missing, "missing_stale_or_failed": missing},
+        {
+            "ready": not missing,
+            "missing_stale_or_failed": missing,
+            "generated_at": now.isoformat(),
+            "source_url": None,
+            "sources": [],
+            "source_url_missing_reason": "readiness summary, no single source",
+            "retrieved_at": now.isoformat(),
+            "freshness": _unknown_freshness(
+                "per-dataset freshness in missing_stale_or_failed"
+            ),
+            "content_sha256": fingerprint(missing),
+            "source_last_available": None,
+            "missing_reason": (
+                None if not missing else "required_data_missing_stale_or_failed"
+            ),
+            "completeness": completeness_fields(
+                not missing,
+                reason=None
+                if not missing
+                else "required datasets missing, stale or failed",
+            ),
+            **licence_fields(),
+        },
         503 if missing else 200,
     )
 
@@ -619,9 +825,7 @@ def _market_freshness(kind, provider, now=None):
     (by provider or by source) are excluded without display rights.
     Never raises: labelling must not break a data read.
     """
-    providers = ["archive", "dolt", "apple"] if provider == "combined" else [provider]
-    if provider == "combined" and _massive_authorized():
-        providers.append("massive")
+    providers = providers_included(provider)
     kinds = _MARKET_BATCH_KINDS.get(kind, (kind,))
     latest_raw = None
     latest_stamp = None
@@ -698,7 +902,8 @@ def status(
             if not {"jobs", "snapshots"} <= tables:
                 raise HTTPException(503, "DATABASE_UNAVAILABLE")
             rows = db.execute(
-                f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched
+                f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched,
+                s.source,s.sha256
                 FROM jobs j LEFT JOIN snapshots s USING(dataset,identity)
                 WHERE (?='' OR j.dataset=?) {massive}
                 ORDER BY j.dataset,j.identity""",
@@ -710,7 +915,7 @@ def status(
                     "" if _massive_authorized() else "WHERE NOT is_massive_source(source)"
                 )
                 batch_rows = db.execute(
-                    f"SELECT provider,kind,observed FROM batches {batch_where}"
+                    f"SELECT provider,kind,observed,source FROM batches {batch_where}"
                 ).fetchall()
     except HTTPException:
         raise
@@ -720,7 +925,7 @@ def status(
     entries = []
     summary = {"fresh": 0, "stale": 0, "failed": 0, "never": 0}
     try:
-        for ds, identity, attempted, last_status, fetched in rows:
+        for ds, identity, attempted, last_status, fetched, source, digest in rows:
             max_age = max_age_for(ds)
             age = _age_seconds(fetched, now)
             label = _freshness_status(age, max_age, last_status, fetched is not None)
@@ -735,14 +940,37 @@ def status(
                     "age_seconds": age,
                     "max_age_seconds": max_age,
                     "status": label,
+                    "source": source,
+                    "source_url": source,
+                    "sources": [source] if source else [],
+                    "retrieved_at": fetched,
+                    "content_sha256": digest,
+                    "freshness": _freshness_block(
+                        ds, fetched, last_status, now=now
+                    ),
+                    "completeness": completeness_fields(
+                        None,
+                        reason="snapshot integrity verified on read; "
+                        "source coverage completeness not asserted",
+                    ),
+                    "missing_reason": (
+                        None
+                        if fetched
+                        else "never_ingested_or_last_refresh_failed"
+                    ),
+                    "source_last_available": fetched,
+                    **licence_fields(source),
                 }
             )
         market_groups = {}
-        for provider, kind, observed in batch_rows:
+        for provider, kind, observed, source in batch_rows:
             group = market_groups.setdefault(
-                (provider, kind), {"batches": 0, "latest": None, "stamp": None}
+                (provider, kind),
+                {"batches": 0, "latest": None, "stamp": None, "sources": set()},
             )
             group["batches"] += 1
+            if source:
+                group["sources"].add(source)
             stamp = _parse_stamp(observed)
             if stamp is not None and (group["stamp"] is None or stamp > group["stamp"]):
                 group["stamp"], group["latest"] = stamp, observed
@@ -761,12 +989,36 @@ def status(
                         age, max_age, None, group["latest"] is not None
                     ),
                     "batches": group["batches"],
+                    "sources": sorted(group["sources"]),
+                    "source_url": (
+                        sorted(group["sources"])[0]
+                        if len(group["sources"]) == 1
+                        else None
+                    ),
+                    "retrieved_at": group["latest"],
+                    "source_last_available": group["latest"],
+                    "missing_reason": None,
+                    "freshness": _freshness_block(kind, group["latest"], now=now),
+                    "completeness": completeness_fields(
+                        None,
+                        reason="per-partition completeness is reported "
+                        "on market reads, not summarised here",
+                    ),
+                    **licence_fields(None, provider),
                 }
             )
     except _FreshnessConfigError as exc:
         return _json(
             503, {"detail": "INVALID_FRESHNESS_MAX_AGE", "variable": str(exc)}
         )
+    page = entries[offset : offset + limit]
+    all_sources = sorted(
+        {e["source"] for e in entries if e["source"]}
+        | {s for m in market_entries for s in m["sources"]}
+    )
+    latest_success = max(
+        (e["last_success"] for e in entries if e["last_success"]), default=None
+    )
     return {
         "generated_at": now.isoformat(),
         "status_rule": STATUS_RULE,
@@ -774,8 +1026,31 @@ def status(
         "limit": limit,
         "offset": offset,
         "summary": summary,
-        "datasets": entries[offset : offset + limit],
+        "datasets": page,
         "market": market_entries,
+        **_envelope(
+            sources=all_sources,
+            retrieved_at=latest_success,
+            freshness=_unknown_freshness(
+                "per-dataset freshness is in datasets[]/market[]; "
+                "summary counts fresh/stale/failed/never"
+            ),
+            complete=summary["stale"] == summary["failed"] == summary["never"] == 0,
+            completeness_reason=(
+                None
+                if summary["stale"] == summary["failed"] == summary["never"] == 0
+                else "some datasets are stale, failed or never ingested; "
+                "see summary and per-dataset missing_reason"
+            ),
+            content_sha256=fingerprint(page),
+            hash_scope="returned datasets page",
+            missing_reason=(
+                None
+                if summary["never"] == 0
+                else "some datasets never ingested; see datasets[]"
+            ),
+            source_last_available=latest_success,
+        ),
     }
 
 
@@ -795,31 +1070,77 @@ def coverage(
     limit: int = Query(500, ge=1, le=500),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
 ):
+    """Snapshot inventory with per-input provenance and licence scope.
+
+    Sources without display rights are hidden. Each input carries
+    source_url, retrieved_at, content_sha256, freshness,
+    completeness, missing_reason, source_last_available and
+    usage_scope/display_rights; per-dataset summaries carry the
+    newest source date and whether it is stale.
+    """
     where = "" if _massive_authorized() else "WHERE NOT is_massive_source(source)"
     with closing(_connect(readonly=True)) as db:
         _register_massive(db)
         total = db.execute(f"SELECT count(*) FROM snapshots {where}").fetchone()[0]
-        inventory = [
-            {"dataset": k, "identity": i, "receipt": "/v1/evidence/" + d}
-            for k, i, d in db.execute(
-                f"SELECT dataset,identity,sha256 FROM snapshots {where} "
-                "ORDER BY dataset,identity LIMIT ? OFFSET ?",
-                (limit, offset),
+        inventory = []
+        for k, i, d, source, fetched in db.execute(
+            f"SELECT dataset,identity,sha256,source,fetched FROM snapshots {where} "
+            "ORDER BY dataset,identity LIMIT ? OFFSET ?",
+            (limit, offset),
+        ):
+            freshness = _freshness_block(k, fetched)
+            inventory.append(
+                {
+                    "dataset": k,
+                    "identity": i,
+                    "receipt": "/v1/evidence/" + d,
+                    "source": source,
+                    "source_url": source,
+                    "sources": [source] if source else [],
+                    "retrieved_at": fetched,
+                    "content_sha256": d,
+                    "freshness": freshness,
+                    "stale": freshness["stale"],
+                    "completeness": completeness_fields(
+                        None,
+                        reason="snapshot integrity verified on read; "
+                        "source coverage completeness not asserted",
+                    ),
+                    "missing_reason": None,
+                    "source_last_available": fetched,
+                    **licence_fields(source),
+                }
             )
-        ]
         rows = db.execute(
             f"SELECT dataset,count(*),min(fetched),max(fetched) FROM snapshots {where} "
             "GROUP BY dataset"
         ).fetchall()
+        snapshots = {}
+        for k, n, a, b in rows:
+            freshness = _freshness_block(k, b)
+            snapshots[k] = {
+                "count": n,
+                "oldest": a,
+                "newest": b,
+                "source_last_available": b,
+                "freshness": freshness,
+                "stale": freshness["stale"],
+                "missing_reason": None,
+                "usage_scope": USAGE_SCOPE_DEFAULT,
+                "usage_scopes_allowed": list(USAGE_SCOPES_ALLOWED),
+                "valuation_eligible": False,
+            }
+        all_sources = sorted(
+            {r[0] for r in db.execute(f"SELECT DISTINCT source FROM snapshots {where}")}
+        )
+        newest = max((b for _, _, _, b in rows if b), default=None)
         return {
             "inputs": inventory,
             "total": total,
             "limit": limit,
             "offset": offset,
             "count_rule": "count active snapshots by dataset",
-            "snapshots": {
-                k: {"count": n, "oldest": a, "newest": b} for k, n, a, b in rows
-            },
+            "snapshots": snapshots,
             "market_sources": [
                 "archive",
                 "dolt",
@@ -827,6 +1148,24 @@ def coverage(
                 "massive (permission required)",
             ],
             "unsupported": ["estimates"],
+            **_envelope(
+                sources=all_sources,
+                retrieved_at=newest,
+                freshness=_unknown_freshness(
+                    "per-input and per-dataset freshness included"
+                ),
+                complete=None,
+                completeness_reason=(
+                    "inventory of stored snapshots; source coverage "
+                    "completeness not asserted"
+                ),
+                content_sha256=fingerprint(inventory),
+                hash_scope="returned inputs page",
+                missing_reason=(
+                    None if total else "no_snapshots_ingested"
+                ),
+                source_last_available=newest,
+            ),
         }
 
 
@@ -837,6 +1176,14 @@ def catalog(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
 ):
+    """Dataset/identity catalog; each row carries provenance + licence.
+
+    Rows include source_url, retrieved_at, content_sha256,
+    freshness, completeness, missing_reason, source_last_available,
+    usage_scope and display_rights per source. Sources without
+    display rights are hidden. The bare-list shape is kept for
+    backward compatibility, so the envelope lives on each row.
+    """
     massive = (
         ""
         if _massive_authorized()
@@ -845,17 +1192,41 @@ def catalog(
     with closing(_connect(readonly=True)) as db:
         _register_massive(db)
         db.row_factory = sqlite3.Row
-        return [
-            dict(row)
-            for row in db.execute(
-                f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched,s.sha256,s.source
+        rows = []
+        for row in db.execute(
+            f"""SELECT j.dataset,j.identity,j.attempted,j.status,s.fetched,s.sha256,s.source
         FROM jobs j LEFT JOIN snapshots s USING(dataset,identity)
         WHERE (?='' OR j.dataset=?) AND substr(j.identity,1,length(?))=?
         {massive}
         ORDER BY j.dataset,j.identity LIMIT ? OFFSET ?""",
-                (dataset, dataset, prefix, prefix, limit, offset),
+            (dataset, dataset, prefix, prefix, limit, offset),
+        ):
+            entry = dict(row)
+            freshness = _freshness_block(
+                entry["dataset"], entry["fetched"], entry["status"]
             )
-        ]
+            entry.update(
+                source_url=entry["source"],
+                sources=[entry["source"]] if entry["source"] else [],
+                retrieved_at=entry["fetched"],
+                content_sha256=entry["sha256"],
+                freshness=freshness,
+                stale=freshness["stale"],
+                completeness=completeness_fields(
+                    None,
+                    reason="snapshot integrity verified on read; "
+                    "source coverage completeness not asserted",
+                ),
+                missing_reason=(
+                    None
+                    if entry["fetched"]
+                    else "never_ingested_or_last_refresh_failed"
+                ),
+                source_last_available=entry["fetched"],
+                **licence_fields(entry["source"]),
+            )
+            rows.append(entry)
+        return rows
 
 
 # --------------------------------------------------------------------------
@@ -891,7 +1262,9 @@ def securities(
             }
             for i, r in enumerate(doc["data"])
         ]
-    return doc
+    if not rows:
+        doc["missing_reason"] = "no_securities_matching_query"
+    return _enrich_doc(doc, "directory", "US")
 
 
 @app.get("/v1/issuers/{symbol}")
@@ -913,17 +1286,19 @@ def profile(symbol: str = PathParam(..., min_length=1, max_length=32)):
             "formerNames",
         )
     }
-    return doc
+    return _enrich_doc(doc, "submissions")
 
 
-@app.get("/v1/issuers/{symbol}/filings")
-def filings(
-    symbol: str = PathParam(..., min_length=1, max_length=32),
-    form: str | None = Query(None, max_length=32),
-    offset: int = Query(0, ge=0, le=MAX_OFFSET),
-    limit: int = Query(50, ge=1, le=500),
-):
-    cik_key = resolve(symbol)
+def _load_filings(cik_key):
+    """Submissions doc + merged filing table for one CIK.
+
+    Follows filings.files archive pages stored at ingest time and
+    merges with recent, deduplicated by accession. A page that was
+    never ingested is reported as missing, never silently treated
+    as a complete history. A CIK with no ingested submissions
+    snapshot raises the honest 404 NOT_INGESTED from _read: it
+    means "not stored locally", not "company does not exist".
+    """
     doc = _read("submissions", cik_key)
     data = doc.get("data")
     recent = (
@@ -933,16 +1308,13 @@ def filings(
     )
     if not isinstance(recent, dict) or not isinstance(recent.get("form"), list):
         raise HTTPException(503, "EVIDENCE_MISMATCH")
-    # Follow filings.files archive pages stored at ingest time and
-    # merge with recent, deduplicated by accession. A page that was
-    # never ingested is reported as missing, never silently treated
-    # as a complete history.
     try:
         archive_refs = ingest.submission_archive_refs(data)
     except ValueError:
         raise HTTPException(503, "EVIDENCE_MISMATCH")
     tables = [recent]
     missing_archives = []
+    archive_sources = []
     for name in archive_refs:
         try:
             page = _read(
@@ -956,34 +1328,101 @@ def filings(
         if not isinstance(page.get("data"), dict):
             raise HTTPException(503, "EVIDENCE_MISMATCH")
         tables.append(page["data"])
+        if page.get("source"):
+            archive_sources.append(page["source"])
     try:
-        recent = ingest.merge_filing_tables(tables)
+        merged = ingest.merge_filing_tables(tables)
     except ValueError:
         raise HTTPException(503, "EVIDENCE_MISMATCH")
+    return doc, data, merged, archive_refs, missing_archives, archive_sources
+
+
+def _normalized_filing(row, cik_key):
+    """Clean filing schema shared by symbol- and CIK-keyed routes."""
+    try:
+        cik_int = int(cik_key)
+    except (TypeError, ValueError):
+        cik_int = None
+    accession = row.get("accessionNumber")
+    if not isinstance(accession, str) or not accession:
+        accession = None
+    form = row.get("form") if isinstance(row.get("form"), str) else None
+    primary = row.get("primaryDocument")
+    if not isinstance(primary, str) or not primary:
+        primary = None
+    primary_url = None
+    primary_reason = None
+    if accession and cik_int is not None and primary:
+        segments = primary.split("/")
+        if any(seg in ("", ".", "..") for seg in segments):
+            primary_reason = "primary_document_path_not_safe_to_link"
+        else:
+            primary_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{cik_int}/"
+                f"{accession.replace('-', '')}/"
+                + "/".join(quote(seg) for seg in segments)
+            )
+    elif primary is None:
+        primary_reason = "primary_document_not_reported_by_source"
+    period = row.get("reportDate")
+    if not isinstance(period, str) or not period:
+        period = None
+    return {
+        "cik": str(cik_key).zfill(10) if cik_key else None,
+        "accession": accession,
+        "form": form,
+        "filed_at": row.get("filingDate"),
+        "accepted_at": row.get("acceptanceDateTime"),
+        "period": period,
+        "period_missing_reason": (
+            None if period else "report_date_not_reported_by_source"
+        ),
+        "primary_document": primary,
+        "primary_document_url": primary_url,
+        "primary_document_url_missing_reason": primary_reason,
+        "filing_index_url": (
+            f"https://www.sec.gov/Archives/edgar/data/{cik_int}/"
+            f"{accession.replace('-', '')}/{accession}-index.html"
+            if cik_int is not None and accession
+            else None
+        ),
+        "is_amendment": bool(form and form.upper().endswith("/A")),
+        "items": row.get("items"),
+        "size": row.get("size"),
+        "is_xbrl": row.get("isXBRL"),
+        "is_inline_xbrl": row.get("isInlineXBRL"),
+        "missing_reason": None,
+    }
+
+
+def _filings_page(cik_key, form, offset, limit, normalized_only):
+    doc, data, table, archive_refs, missing_archives, archive_sources = (
+        _load_filings(cik_key)
+    )
     # Filter to indices first; build row dicts only for the page.
     indices = [
         i
-        for i, f in enumerate(recent["form"])
+        for i, f in enumerate(table["form"])
         if not form or (isinstance(f, str) and f == form.upper())
     ]
-    try:
-        cik = int(data.get("cik"))
-    except (TypeError, ValueError):
-        cik = None
     rows = []
     for i in indices[offset : offset + limit]:
-        row = {
+        raw_row = {
             k: (v[i] if isinstance(v, list) and i < len(v) else None)
-            for k, v in recent.items()
+            for k, v in table.items()
         }
-        accession = row.get("accessionNumber")
-        row["filing_url"] = (
-            f"https://www.sec.gov/Archives/edgar/data/{cik}/"
-            f"{accession.replace('-', '')}/{accession}-index.html"
-            if cik is not None and isinstance(accession, str) and accession
-            else None
-        )
-        rows.append(row)
+        normalized = _normalized_filing(raw_row, cik_key)
+        if normalized_only:
+            rows.append(normalized)
+        else:
+            # Backward compatible: raw SEC column names stay, the
+            # normalized fields are added alongside them.
+            raw_row["filing_url"] = normalized["filing_index_url"]
+            raw_row.update(normalized)
+            rows.append(raw_row)
+    sources = sorted(
+        {s for s in [doc.get("source"), *archive_sources] if s}
+    )
     doc.update(
         scope=(
             "SEC submissions recent plus archived filings.files pages"
@@ -991,14 +1430,79 @@ def filings(
             else "SEC submissions recent plus ingested archive pages; "
             "history incomplete, archive pages missing"
         ),
+        cik=str(cik_key).zfill(10),
+        form_filter=form.upper() if form else None,
         total=len(indices),
+        limit=limit,
+        offset=offset,
         data=rows,
         archive_pages_expected=len(archive_refs),
         archive_pages_loaded=len(archive_refs) - len(missing_archives),
         archive_pages_missing=missing_archives,
         history_complete=not missing_archives,
+        sources=sources,
+        missing_reason=(
+            None
+            if indices
+            else "no_filings_matching_form"
+            if form
+            else "no_filings_in_submissions_snapshot"
+        ),
     )
-    return doc
+    return _enrich_doc(
+        doc,
+        "submissions",
+        cik_key,
+        complete=not missing_archives,
+        completeness_reason=(
+            None
+            if not missing_archives
+            else "archive pages missing: " + ", ".join(missing_archives)
+        ),
+    )
+
+
+@app.get("/v1/issuers/{symbol}/filings")
+def filings(
+    symbol: str = PathParam(..., min_length=1, max_length=32),
+    form: str | None = Query(None, max_length=32),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Filings by ticker (raw SEC columns plus normalized fields).
+
+    Prefer the CIK-keyed route for stable identity: tickers can be
+    reused or ambiguous. history_complete=false means archive pages
+    were never ingested; the rows served are flagged, not hidden.
+    """
+    return _filings_page(resolve(symbol), form, offset, limit, False)
+
+
+@app.get("/v1/companies/{cik}/filings")
+def company_filings(
+    cik: str = PathParam(
+        ..., pattern=r"^[0-9]{1,10}$", description="SEC CIK, 1-10 digits"
+    ),
+    form: str | None = Query(
+        None, max_length=32, description="Exact form filter, e.g. 10-K"
+    ),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Filings by CIK: clean, versioned, normalized schema.
+
+    Each row: cik, accession, form, filed_at, accepted_at, period
+    (null plus period_missing_reason when unreported),
+    primary_document, primary_document_url, filing_index_url,
+    is_amendment. Pagination via limit/offset with total. A form
+    filter matching nothing is 200 with total=0 and missing_reason,
+    not 404. 404 NOT_INGESTED means no submissions snapshot is
+    stored locally for this CIK; it does not assert the company
+    does not exist. Same bearer auth as every other /v1 route.
+    """
+    if int(cik) == 0:
+        raise HTTPException(422, "INVALID_CIK")
+    return _filings_page(cik.zfill(10), form, offset, limit, True)
 
 
 @app.get("/v1/issuers/{symbol}/facts")
@@ -1016,18 +1520,18 @@ def facts(
         except (KeyError, TypeError):
             raise HTTPException(404, "CONCEPT_NOT_REPORTED")
         doc.update(taxonomy=taxonomy, concept=concept)
-    return doc
+    return _enrich_doc(doc, "facts")
 
 
 @app.get("/v1/issuers/{symbol}/submissions")
 def submissions(symbol: str = PathParam(..., min_length=1, max_length=32)):
     # Whole document by design; core caches the verified read.
-    return _read("submissions", resolve(symbol))
+    return _enrich_doc(_read("submissions", resolve(symbol)), "submissions")
 
 
 @app.get("/v1/treasury/{year}")
 def treasury(year: int = PathParam(..., ge=1900, le=2100)):
-    return _read("treasury", str(year))
+    return _enrich_doc(_read("treasury", str(year)), "treasury", str(year))
 
 
 @app.get("/v1/data/{dataset}/{key}")
@@ -1052,7 +1556,24 @@ def dataset_rows(
             and isinstance(r.get("symbol") or r.get("ticker"), str)
             and (r.get("symbol") or r.get("ticker")).upper() == symbol.upper()
         ]
-    doc.update(total=len(rows), data=rows[offset : offset + limit])
+    page = rows[offset : offset + limit]
+    if dataset == "prices":
+        # Surface currency/exchange_mic/instrument_id/
+        # adjustment_basis/open_null_reason/missing_reason and
+        # integer volume; absent fields are null plus a reason.
+        page = [surface_price_fields(r) for r in page]
+        dates = [
+            r["date"]
+            for r in rows
+            if isinstance(r, dict) and isinstance(r.get("date"), str)
+        ]
+        if dates:
+            doc["source_last_available"] = max(dates)
+    doc.update(total=len(rows), limit=limit, offset=offset, data=page)
+    if not rows:
+        doc["missing_reason"] = (
+            "no_rows_matching_symbol" if symbol else "snapshot_has_no_rows"
+        )
     evidence = doc.setdefault("evidence", {})
     if isinstance(evidence, dict):
         evidence["returned_rows"] = [
@@ -1067,7 +1588,7 @@ def dataset_rows(
     doc["freshness"] = _freshness_block(
         dataset, doc.get("stored_at"), _job_status(dataset, key)
     )
-    return doc
+    return _enrich_doc(doc, dataset, key)
 
 
 @app.get("/v1/stocks/{symbol}/statements/{statement}")
@@ -1137,7 +1658,19 @@ def statements(
         }
     if not doc["data"]:
         raise HTTPException(404, "NO_MATCHING_CONCEPTS")
-    return doc
+    if doc["missing"]:
+        doc["missing_reason"] = "concepts_not_reported:" + ",".join(doc["missing"])
+    return _enrich_doc(
+        doc,
+        "facts",
+        cik_key,
+        complete=not doc["missing"],
+        completeness_reason=(
+            None
+            if not doc["missing"]
+            else "selected concepts not reported; see missing"
+        ),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1145,14 +1678,65 @@ def statements(
 # --------------------------------------------------------------------------
 
 
+def _universe_sources(provider):
+    """Distinct source URLs behind a universe audit; never raises."""
+    providers = providers_included(provider)
+    try:
+        with closing(_connect(readonly=True)) as db:
+            _register_massive(db)
+            massive = (
+                "" if _massive_authorized() else " AND NOT is_massive_source(source)"
+            )
+            sources = {
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT source FROM snapshots "
+                    "WHERE dataset IN ('directory','listings','facts')"
+                    + massive
+                )
+                if r[0]
+            }
+            tables = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if "batches" in tables:
+                sources |= {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT DISTINCT source FROM batches "
+                        "WHERE provider IN (%s)%s"
+                        % (",".join("?" * len(providers)), massive),
+                        providers,
+                    )
+                    if r[0]
+                }
+            return sorted(sources)
+    except (FileNotFoundError, sqlite3.Error):
+        return []
+
+
 @app.get("/v1/universe/{session}")
 def universe(
     session: date,
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
     include_sources: bool = False,
-    provider: Literal["archive", "massive", "apple", "dolt", "combined"] = "archive",
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     limit: int = Query(100, ge=1, le=1000),
 ):
+    """Session universe for one pinned provider (required, no default).
+
+    provider=combined is explicit only; providers_included lists the
+    merged set and each row's providers_on_date shows who reported.
+    Incomplete partitions are rejected 409 by default; pass
+    include_incomplete=true for flagged rows. Rows carry
+    missing_reason and source_last_available (last price date).
+    """
     if provider == "massive" and not _massive_authorized():
         raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
     try:
@@ -1168,12 +1752,71 @@ def universe(
         complete = incomplete == 0
     else:
         complete = not incomplete
+    _reject_incomplete(complete, incomplete, include_incomplete)
+    page = []
+    for row in rows[offset : offset + limit]:
+        if isinstance(row, dict):
+            row = dict(row)
+            row.setdefault("source_last_available", row.get("last_price"))
+            if "missing_reason" not in row:
+                status = row.get("price_status")
+                row["missing_reason"] = (
+                    None
+                    if status == "observed"
+                    else "no_price_observed_for_session"
+                    if status == "missing"
+                    else "only_older_price_available"
+                    if status == "older_only"
+                    else None
+                )
+        page.append(row)
+    freshness = _market_freshness("prices", provider)
+    evidence = summary.get("evidence") if isinstance(summary.get("evidence"), dict) else {}
+    missing_prices = summary.get("missing_session_prices")
     return {
         "summary": summary,
+        "provider": provider,
+        "providers_included": providers_included(provider),
+        "provider_semantics": _provider_semantics(provider),
+        "include_incomplete": include_incomplete,
         "total": len(rows),
+        "limit": limit,
+        "offset": offset,
         "complete": complete,
         "incomplete_partitions": incomplete,
-        "rows": rows[offset : offset + limit],
+        "rows": page,
+        **_envelope(
+            sources=_universe_sources(provider),
+            retrieved_at=freshness.get("last_success"),
+            freshness=freshness,
+            complete=complete,
+            incomplete_partitions=incomplete if isinstance(incomplete, list) else [],
+            completeness_reason=(
+                None if complete else "incomplete partitions; see summary"
+            ),
+            content_sha256=evidence.get("source_set_sha256")
+            or fingerprint(page),
+            hash_scope=(
+                "source set" if evidence.get("source_set_sha256") else "returned rows page"
+            ),
+            missing_reason=(
+                "missing_session_prices_reported_in_summary"
+                if isinstance(missing_prices, int) and missing_prices
+                else None
+            ),
+            source_last_available=session.isoformat(),
+            provider=provider,
+        ),
+        # Multiple inputs feed the audit, so sources is the list;
+        # per-input evidence receipts need include_sources=true.
+        "source_url_missing_reason": (
+            "multiple sources; see sources"
+            + (
+                " and summary.inputs receipts"
+                if include_sources
+                else "; pass include_sources=true for receipts"
+            )
+        ),
     }
 
 
@@ -1188,12 +1831,28 @@ def _check_period(start, end, max_days):
 def market_data(
     symbol: str = PathParam(..., min_length=1, max_length=32),
     kind: Literal["prices", "actions"] = PathParam(...),
-    provider: Literal["archive", "massive", "apple", "dolt", "combined"] = "archive",
+    provider: ProviderParam = Query(..., description=PROVIDER_DESCRIPTION),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
     start: date | None = None,
     end: date | None = None,
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
 ):
+    """Market rows for one pinned provider (required, no default).
+
+    BREAKING: provider used to default to archive; omitting it is
+    now 422. provider=combined merges providers_included explicitly,
+    each row labelled with its own provider. Incomplete partitions
+    are rejected 409 INCOMPLETE_PARTITIONS by default (previously
+    served flagged); include_incomplete=true opts into flagged
+    rows. Price rows surface currency, exchange_mic, instrument_id,
+    adjustment_basis, open_null_reason, missing_reason and integer
+    volume (null plus a reason when the source did not report a
+    field). usage_scope/display_rights/valuation_eligible and the
+    no-live-use boundary are on every response.
+    """
     end = end or date.today()
     start = start or (end - timedelta(days=MARKET_MAX_DAYS))
     _check_period(start, end, MARKET_MAX_DAYS)
@@ -1206,7 +1865,11 @@ def market_data(
     rows, total, meta = _observations(
         symbol.upper(), kind, start.isoformat(), end.isoformat(), provider, limit, offset
     )
+    _reject_incomplete(
+        meta["complete"], meta["incomplete_partitions"], include_incomplete
+    )
     if not total:
+        # No observations for the pinned provider in range.
         raise HTTPException(404, "NO_OBSERVATIONS")
     with closing(_connect(readonly=True)) as db:
         quarantined = (
@@ -1227,30 +1890,78 @@ def market_data(
             symbol.upper(), kind, start.isoformat(), end.isoformat(), provider, 1, total - 1
         )
         last = tail[0].get("date") if tail and isinstance(tail[0], dict) else None
+    if kind == "prices":
+        rows = [surface_price_fields(r) for r in rows]
+    else:
+        rows = [
+            {**r, "missing_reason": r.get("missing_reason")}
+            if isinstance(r, dict)
+            else r
+            for r in rows
+        ]
     providers, attributions = _attribution(rows)
+    sources = _row_sources(rows)
+    freshness = _market_freshness(kind, provider)
+    missing_reason = None
+    if quarantined:
+        missing_reason = "quarantined_invalid_rows_excluded"
+    elif not rows:
+        missing_reason = "offset_beyond_total"
     return {
         "provider": provider,
+        "providers_included": meta["providers_included"],
+        "provider_semantics": _provider_semantics(provider),
+        "include_incomplete": include_incomplete,
         "providers": providers,
         "attributions": attributions,
         "attribution": "; ".join(attributions) if attributions else provider,
+        "symbol": symbol.upper(),
+        "kind": kind,
         "total": total,
+        "limit": limit,
+        "offset": offset,
         "complete": meta["complete"],
         "incomplete_partitions": meta["incomplete_partitions"],
         "last_observation": last,
         "as_of": end,
-        "valuation_eligible": False,
         "quarantined_dates": quarantined,
-        "freshness": _market_freshness(kind, provider),
         "data": rows,
+        **_envelope(
+            source_url=sources[0] if len(sources) == 1 else None,
+            sources=sources,
+            retrieved_at=_max_stamp(rows) or freshness.get("last_success"),
+            freshness=freshness,
+            complete=meta["complete"],
+            incomplete_partitions=meta["incomplete_partitions"],
+            completeness_reason=(
+                None
+                if meta["complete"]
+                else "incomplete partitions included by explicit opt-in"
+            ),
+            content_sha256=fingerprint(rows),
+            hash_scope="returned rows page",
+            missing_reason=missing_reason,
+            source_last_available=last,
+            provider=provider,
+        ),
     }
 
 
 @app.get("/v1/evidence/{digest}")
 def evidence(digest: str = PathParam(..., min_length=1, max_length=128)):
+    """Source receipt: source_url/sources, retrieved_at, hash, licence."""
     _require_tables()
     result = receipt(digest)  # rights-checked in core, both branches
     if isinstance(result, dict):
         _check_source_rights(result.get("source"))
+        result.setdefault(
+            "freshness",
+            _freshness_block(
+                result.get("dataset") or "evidence",
+                result.get("first_stored_at"),
+            ),
+        )
+        result["stale"] = result["freshness"].get("stale")
     return result
 
 
@@ -1263,7 +1974,10 @@ def fact_evidence(
 ):
     doc = _read("facts", resolve(symbol))
     try:
-        return sec_facts(doc, taxonomy, concept, unit)
+        result = sec_facts(doc, taxonomy, concept, unit)
+        result["freshness"] = _freshness_block("facts", doc.get("stored_at"))
+        result["stale"] = result["freshness"].get("stale")
+        return result
     except HTTPException:
         raise
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -1276,37 +1990,88 @@ def combine(
     kind: Literal["prices", "actions"] = PathParam(...),
     start: date = Query(...),
     end: date = Query(...),
+    provider: Literal["combined"] | None = Query(
+        None,
+        description="Optional pin; this route is combined by name and "
+        "only accepts provider=combined.",
+    ),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
 ):
+    """Explicit combined read, grouped for cross-provider comparison.
+
+    The route name is the explicit combined opt-in (provider may
+    also be pinned to combined; any other value is 422).
+    providers_included lists the merged set; every observation
+    keeps its own provider. Incomplete partitions are rejected 409
+    by default; include_incomplete=true returns flagged groups.
+    """
     _check_period(start, end, COMBINE_MAX_DAYS)
     _require_tables(("observations", "batches"))
     # Groups are paginated after reconcile, inside the capped range.
     rows, total, meta = _observations(
         symbol.upper(), kind, start.isoformat(), end.isoformat(), "combined", 100000, 0
     )
+    complete = bool(meta["complete"] and total <= len(rows))
+    _reject_incomplete(complete, meta["incomplete_partitions"], include_incomplete)
+    if kind == "prices":
+        rows = [surface_price_fields(r) for r in rows]
     try:
         groups = reconcile(rows)
     except ValueError:
         raise HTTPException(503, "RECONCILE_FAILED")
     page = groups[offset : offset + limit]
-    providers, attributions = _attribution(
-        [obs for group in page for obs in group.get("observations", [])]
+    page_obs = [obs for group in page for obs in group.get("observations", [])]
+    providers, attributions = _attribution(page_obs)
+    sources = _row_sources(page_obs)
+    freshness = _market_freshness(kind, "combined")
+    last = max(
+        (g["date"] for g in groups if isinstance(g.get("date"), str)),
+        default=None,
     )
     return {
         "status": "observed" if groups else "unavailable",
         "reason": None if groups else "no observations for requested interval",
-        "valuation_eligible": False,
+        "provider": "combined",
+        "providers_included": meta["providers_included"],
+        "provider_semantics": _provider_semantics("combined"),
+        "include_incomplete": include_incomplete,
+        "symbol": symbol.upper(),
+        "kind": kind,
         "group_count": len(groups),
         "total": len(groups),
-        "complete": bool(meta["complete"] and total <= len(rows)),
+        "limit": limit,
+        "offset": offset,
+        "complete": complete,
         "incomplete_partitions": meta["incomplete_partitions"],
         "providers": providers,
         "attributions": attributions,
         "attribution": "; ".join(attributions) if attributions else ATTR,
         "rule": "compare-v1, group by day and type, compare reported close or action value without conversion",
-        "freshness": _market_freshness(kind, "combined"),
         "groups": page,
+        **_envelope(
+            source_url=sources[0] if len(sources) == 1 else None,
+            sources=sources,
+            retrieved_at=_max_stamp(page_obs) or freshness.get("last_success"),
+            freshness=freshness,
+            complete=complete,
+            incomplete_partitions=meta["incomplete_partitions"],
+            completeness_reason=(
+                None
+                if complete
+                else "incomplete partitions included by explicit opt-in"
+            ),
+            content_sha256=fingerprint(page),
+            hash_scope="returned groups page",
+            missing_reason=(
+                None if groups else "no_observations_for_requested_interval"
+            ),
+            source_last_available=last,
+            provider="combined",
+        ),
     }
 
 
@@ -1314,10 +2079,22 @@ def combine(
 def session_rows(
     session: date,
     kind: Literal["prices", "dividends", "splits"] = PathParam(...),
+    provider: Literal["dolt"] | None = Query(
+        None,
+        description="Optional pin; this route serves the dolt "
+        "partition only and accepts provider=dolt.",
+    ),
+    include_incomplete: bool = Query(
+        False, description=INCLUDE_INCOMPLETE_DESCRIPTION
+    ),
     offset: int = Query(0, ge=0, le=MAX_OFFSET),
     limit: int = Query(200, ge=1, le=1000),
 ):
     """One verified DoltHub partition, read-only, no DDL.
+
+    Single-source by construction (provider_id=dolt; no provider is
+    chosen among alternatives). Incomplete partitions are rejected
+    409 by default; include_incomplete=true returns flagged rows.
 
     Verification per request: the batch digest is checked against the
     raw bytes (versions table first, batches.raw as fallback), the
@@ -1374,7 +2151,8 @@ def session_rows(
         ).fetchone()
         if not batch:
             raise HTTPException(404, "NO_PARTITION")
-        digest, raw, _source, normalized, n, observed = batch
+        _reject_incomplete(complete, incomplete, include_incomplete)
+        digest, raw, source, normalized, n, observed = batch
         if normalized is None or n is None:
             raise HTTPException(503, "PARTITION_NOT_VERIFIED")
         if raw is None or sha(raw) != digest:
@@ -1411,9 +2189,15 @@ def session_rows(
             records.append(record)
         return {
             "provider": "DoltHub post-no-preference/stocks",
+            "provider_id": "dolt",
+            "providers_included": ["dolt"],
+            "provider_semantics": _provider_semantics("dolt"),
+            "include_incomplete": include_incomplete,
             "period": part,
             "scope": "day" if kind == "prices" else "calendar month snapshot",
             "total": n,
+            "limit": limit,
+            "offset": offset,
             "complete": complete,
             "incomplete_partitions": incomplete,
             "receipt": "/v1/evidence/" + digest,
@@ -1424,9 +2208,24 @@ def session_rows(
                 "to symbol/day/partition; full normalized checksum bound at "
                 "certification and trigger-invalidated on write"
             ),
-            "valuation_eligible": False,
-            "freshness": _freshness_block(kind, observed),
             "data": records,
+            **_envelope(
+                source_url=source,
+                retrieved_at=observed,
+                freshness=_freshness_block(kind, observed),
+                complete=complete,
+                incomplete_partitions=incomplete,
+                completeness_reason=(
+                    None
+                    if complete
+                    else "incomplete partition included by explicit opt-in"
+                ),
+                content_sha256=digest,
+                hash_scope="source batch raw bytes",
+                missing_reason=None if records else "offset_beyond_total",
+                source_last_available=part,
+                provider="dolt",
+            ),
         }
 
 
@@ -1445,7 +2244,47 @@ def session_gaps(
     if not isinstance(report, dict) or not isinstance(report.get("data"), list):
         raise HTTPException(503, "EVIDENCE_MISMATCH")
     report.setdefault("total", len(report["data"]))
-    report["data"] = report["data"][offset : offset + limit]
+    page = []
+    for row in report["data"][offset : offset + limit]:
+        if isinstance(row, dict):
+            row = dict(row)
+            row.setdefault(
+                "missing_reason", "no_price_observed_for_session"
+            )
+            row.setdefault("source_last_available", None)
+            row.setdefault(
+                "source_last_available_missing_reason",
+                "no_price_observed_for_session",
+            )
+        page.append(row)
+    report["data"] = page
+    report["limit"] = limit
+    report["offset"] = offset
+    unpriced = report.get("unpriced")
+    for field, value in _envelope(
+        source_url=report.get("activity_source"),
+        retrieved_at=None,
+        freshness=_unknown_freshness(
+            "gap report does not carry a retrieval time; see "
+            "activity receipt for source provenance"
+        ),
+        complete=(unpriced == 0) if isinstance(unpriced, int) else None,
+        completeness_reason=(
+            None
+            if unpriced == 0
+            else "unpriced listings reported; no price is inferred"
+        ),
+        content_sha256=report.get("activity_digest")
+        or report.get("result_sha256"),
+        hash_scope="activity source snapshot",
+        missing_reason=(
+            "no_price_observed_for_session"
+            if isinstance(unpriced, int) and unpriced
+            else None
+        ),
+        source_last_available=report.get("session"),
+    ).items():
+        report.setdefault(field, value)
     return report
 
 
@@ -1457,6 +2296,7 @@ _ERROR_RESPONSES = {
     "401": {"description": "Missing or wrong bearer key"},
     "403": {"description": "Display rights required for this source"},
     "404": {"description": "Not ingested / unknown dataset, symbol or evidence"},
+    "409": {"description": "Incomplete partitions withheld by default; retry with include_incomplete=true for flagged rows"},
     "422": {"description": "Validation error (bounds, date range, lengths)"},
     "429": {"description": "Rate limited; see Retry-After"},
     "503": {"description": "Database unavailable, key misconfigured, or evidence mismatch"},
@@ -1466,7 +2306,12 @@ _ERROR_RESPONSES = {
 def custom_openapi():
     if app.openapi_schema:
         return app.openapi_schema
-    schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
     schema.setdefault("components", {})["securitySchemes"] = {
         "bearerAuth": {"type": "http", "scheme": "bearer"}
     }

@@ -19,6 +19,11 @@ from _verify_common import (
     quote_segment,
     safe_ref_url,
 )
+from market import (
+    MISSING_PRICE_REASONS,
+    validate_corporate_actions,
+    validate_price_row,
+)
 
 
 def run(client):
@@ -50,9 +55,20 @@ def run(client):
     totals = collections.Counter()
     last = ""
     for row in rows:
+        # Missing-price taxonomy, when the API surfaces it: a reason
+        # exactly when there is no price on the session, never zero.
+        if "missing_reason" in row:
+            validate(
+                row["missing_reason"] is None
+                if row["price_on_date"]
+                else row["missing_reason"] in MISSING_PRICE_REASONS
+            )
+            if row["missing_reason"]:
+                totals["missing_" + row["missing_reason"]] += 1
         if not row["archive_symbol"]:
             continue
         symbol = row["symbol"]
+        symbol_prices, symbol_actions = [], []
         for kind in ("prices", "actions"):
             path = f"/v1/stocks/{quote_segment(symbol)}/market/{kind}"
             offset = 0
@@ -80,13 +96,20 @@ def run(client):
                         lo, hi = Decimal(r["low"]), Decimal(r["high"])
                         validate(
                             0 < lo <= Decimal(r["close"]) <= hi
-                            and Decimal(r["volume"]) >= 0
+                            and Decimal(str(r["volume"])) >= 0
                         )
                         if r["open"] is None:
                             validate("open" in r["missing"])
                             totals["missing_open"] += 1
                         else:
                             validate(lo <= Decimal(r["open"]) <= hi)
+                        if "adjustment_basis" in r:
+                            # New typed contract; legacy rows counted.
+                            validate_price_row(r)
+                            totals["typed_price_rows"] += 1
+                        else:
+                            totals["legacy_price_rows"] += 1
+                        symbol_prices.append(r)
                     elif r["type"] == "split":
                         validate(
                             Decimal(r["numerator"]) > 0
@@ -94,6 +117,10 @@ def run(client):
                         )
                     else:
                         validate(r["type"] == "dividend" and Decimal(r["amount"]) > 0)
+                        if "currency_reason" in r and r.get("currency") is None:
+                            validate(bool(r["currency_reason"]))
+                    if kind == "actions":
+                        symbol_actions.append(r)
                     previous = r["date"]
                 offset += len(page["data"])
                 if offset >= page["total"]:
@@ -105,6 +132,10 @@ def run(client):
             )
             totals[kind] += offset
             totals["checked_paths"] += 1
+        # Flagged, never auto-corrected and never a hard failure here:
+        # unknown-basis archive rows legitimately cannot validate.
+        for check in validate_corporate_actions(symbol_prices, symbol_actions):
+            totals["corporate_action_" + check["status"]] += 1
     print(
         json.dumps(
             {"summary": summary, "validated": dict(totals), "latest_price_date": last},

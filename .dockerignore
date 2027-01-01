@@ -21,3 +21,6 @@
 !previous_session.py
 !scheduler.py
 !verify_sources.py
+!statement_facts.py
+!serve.py
+!accuracy.py

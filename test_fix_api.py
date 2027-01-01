@@ -261,7 +261,7 @@ class MarketShapeTests(FixBase):
 
         with patch.object(api, "all_observations", fake):
             body = self.client.get(
-                "/v1/stocks/ABC/market/prices?provider=combined"
+                "/v1/stocks/ABC/market/prices?provider=combined&include_incomplete=true"
                 "&start=2025-01-01&end=2025-01-31&limit=1"
             ).json()
         self.assertEqual(body["total"], 2)
@@ -306,7 +306,7 @@ class MarketShapeTests(FixBase):
     def test_universe_completeness_passthrough(self):
         summary = {"incomplete_partitions": 2}
         with patch.object(api, "audit", return_value=(summary, [{"symbol": "ABC"}])):
-            body = self.client.get("/v1/universe/2025-01-02").json()
+            body = self.client.get("/v1/universe/2025-01-02?provider=archive&include_incomplete=true").json()
         self.assertFalse(body["complete"])
         self.assertEqual(body["incomplete_partitions"], 2)
         self.assertEqual(body["total"], 1)
@@ -346,7 +346,7 @@ class OpenApiTests(FixBase):
         on_disk = json.loads((Path(__file__).parent / "openapi.json").read_text())
         self.assertEqual(on_disk, app.openapi())
         self.assertEqual(app.title, "US Equity Data API")
-        self.assertEqual(app.version, "0.6.0")
+        self.assertEqual(app.version, "0.7.0")
         scheme = on_disk["components"]["securitySchemes"]["bearerAuth"]
         self.assertEqual(scheme, {"type": "http", "scheme": "bearer"})
         health = on_disk["paths"]["/healthz"]["get"]

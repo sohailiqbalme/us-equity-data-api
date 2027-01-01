@@ -5,6 +5,17 @@ services:
     # directly. Put a TLS reverse proxy in front for any remote access.
     ports: ["127.0.0.1:8090:8090"]
     environment:
+      # serve.py bind policy: inside the container the API binds
+      # 0.0.0.0:8090 plain HTTP, which serve.py only allows under this
+      # explicit acknowledgement. It is safe here ONLY because the
+      # port above is published on host loopback (127.0.0.1) -- remote
+      # access must go through a TLS-terminating reverse proxy on the
+      # host. If you publish the port on a non-loopback host address,
+      # remove this acknowledgement and configure TLS instead
+      # (mount cert/key and set DATA_TLS_CERT / DATA_TLS_KEY).
+      DATA_HOST: "0.0.0.0"
+      DATA_PORT: "8090"
+      DATA_REVERSE_PROXY_ACK: "tls-terminating-reverse-proxy"
       # Required, fail-closed: generate your own key (>= 32 characters),
       # e.g. python3 -c "import secrets; print(secrets.token_hex(32))"
       DATA_API_KEY: ${DATA_API_KEY:?set your own generated DATA_API_KEY}
@@ -27,7 +38,8 @@ services:
     pids_limit: 128
     tmpfs: ["/tmp:size=64m,mode=1777"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      # Scheme-aware probe (http here; https if TLS env is configured).
+      test: ["CMD", "python", "serve.py", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

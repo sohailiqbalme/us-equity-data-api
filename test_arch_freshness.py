@@ -331,7 +331,11 @@ class FreshnessBlockTests(FreshnessBase):
         body = self.client.get("/v1/data/prices/ABC").json()
         # Existing fields unchanged.
         self.assertEqual(body["total"], 1)
-        self.assertEqual(body["data"], PRICES_BODY)
+        # Stored fields preserved; 0.7.0 surfaces typed/identity fields.
+        for key, value in PRICES_BODY[0].items():
+            expected = int(value) if key == "volume" else value  # 0.7.0 typed volume
+            self.assertEqual(body["data"][0][key], expected)
+        self.assertIn("currency", body["data"][0])
         self.assertIn("source_sha256", body)
         self.assertIn("evidence", body)
         freshness = body["freshness"]
@@ -349,7 +353,9 @@ class FreshnessBlockTests(FreshnessBase):
             response = self.client.get("/v1/data/prices/ABC")
             self.assertEqual(response.status_code, 200)
             body = response.json()
-            self.assertEqual(body["data"], PRICES_BODY)
+            for key, value in PRICES_BODY[0].items():
+                expected = int(value) if key == "volume" else value
+                self.assertEqual(body["data"][0][key], expected)
             freshness = body["freshness"]
             self.assertTrue(freshness["stale"])
             self.assertEqual(freshness["status"], "failed")
@@ -373,7 +379,9 @@ class FreshnessBlockTests(FreshnessBase):
                 "&start=2025-01-01&end=2025-01-31"
             ).json()
             self.assertEqual(body["total"], 1)  # existing fields intact
-            self.assertEqual(body["data"], rows)
+            for key, value in rows[0].items():
+                self.assertEqual(body["data"][0][key], value)
+            self.assertEqual(body["data"][0]["adjustment_basis"], "raw")
             freshness = body["freshness"]
             self.assertEqual(freshness["status"], "fresh")
             self.assertFalse(freshness["stale"])

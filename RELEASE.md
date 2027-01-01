@@ -1,4 +1,4 @@
-# US Equity Data API 0.6.0 | 1 January 2027
+# US Equity Data API 0.7.0 | 1 January 2027
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
@@ -180,3 +180,5 @@ those, 45 also had positive December 31 FINRA volume. The union contains
 269 symbols. Neither check provided positive evidence for 355. Prior prices
 cannot fill December 31 gaps. Test totals refer to local checks, including
 the restored database, rather than production certification.
+
+0.7.0 contract-hardening: see CHANGELOG 0.7.0 (provider pinning, incomplete-partition rejection, typed volume are breaking). Live accuracy run remains BLOCKED until a real SEC contact email is provided; Docker/CI unverified until workflow runs.

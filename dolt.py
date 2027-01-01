@@ -8,10 +8,9 @@ import re
 import subprocess
 import time
 from datetime import date
-from decimal import Decimal
 from urllib.parse import urlencode
 
-from market import bar, positive, put
+from market import action_identity, bar, positive, put
 from refresh import writer_lock
 
 BASE = "https://www.dolthub.com/api/v1alpha1/post-no-preference/stocks/"
@@ -163,17 +162,19 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
                     r = bar(
                         t,
                         day,
-                        x["open"],
+                        x.get("open"),
                         x["high"],
                         x["low"],
                         x["close"],
                         x["volume"],
                         "unverified",
+                        provider="dolt",
+                        exchange=x.get("exchange") or x.get("mic"),
+                        currency=x.get("currency"),
+                        share_class=x.get("share_class"),
                     )
                     r["activity"] = (
-                        "zero_volume"
-                        if Decimal(str(x["volume"])) == 0
-                        else "reported_volume"
+                        "zero_volume" if r["volume"] == 0 else "reported_volume"
                     )
                 elif table == "split":
                     r = {
@@ -184,15 +185,26 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
                         "denominator": positive(x["for_factor"]),
                         "date_basis": "ex_date",
                     }
+                    r.update(action_identity(
+                        t, x.get("exchange") or x.get("mic"),
+                        x.get("currency"), None, x.get("share_class")))
                 else:
                     r = {
                         "symbol": t,
                         "date": day,
                         "type": "dividend",
                         "amount": positive(x["amount"]),
-                        "currency": None,
+                        "currency": x.get("currency"),
+                        "currency_basis": "stated_by_source"
+                        if x.get("currency") else None,
+                        "currency_reason": None if x.get("currency")
+                        else "not_stated_by_source",
                         "date_basis": "ex_date",
                     }
+                    r.update(action_identity(
+                        t, x.get("exchange") or x.get("mic"),
+                        r["currency"], r["currency_basis"],
+                        x.get("share_class"), is_dividend=True))
             except (ValueError, ArithmeticError, TypeError, KeyError):
                 invalid.append((t + "|" + day, "invalid values"))
                 continue

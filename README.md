@@ -205,7 +205,7 @@ cannot grant rights. Verify endpoint entitlements before use.
 
 ```sh
 export REQUIRED_DATA="directory:US,submissions:0000320193,facts:0000320193"
-python -m uvicorn api:app --host 127.0.0.1 --port 8090
+python serve.py   # loopback by default; see TLS below
 ```
 
 Keep the server and the consuming backend on the same private host. Every
@@ -413,3 +413,28 @@ its output must not be presented as an official market record.
 - Federal Reserve feeds: https://www.federalreserve.gov/feeds/press_all.xml
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
+
+## Contract notes (0.7.0)
+
+- Market/universe reads require a pinned `provider` parameter;
+  `provider=combined` is explicit-only and lists `providers_included`.
+  Incomplete partitions return 409 unless `include_incomplete=true`.
+- Price rows are typed: integer `volume`, `open` or null +
+  `open_null_reason`, currency/exchange MIC/instrument ID (null +
+  reason when unstated), `adjustment_basis` raw/adjusted/unknown,
+  `missing_reason` and `source_last_available_date` for gaps.
+- Every data response carries provenance (source URL, retrieved_at,
+  freshness, completeness, content hash) and licence fields
+  (`usage_scope`, `display_rights`, `valuation_eligible=false`,
+  `live_use_allowed=false`). Research/academic/internal use only;
+  no live use until display rights are granted per source.
+- Filings: `GET /v1/companies/{cik}/filings` is the clean CIK-keyed
+  contract; symbol-keyed routes remain for compatibility.
+- Serving: `python serve.py` binds loopback. Remote serving requires
+  TLS (`DATA_TLS_CERT` + `DATA_TLS_KEY`) or a TLS-terminating reverse
+  proxy acknowledged via
+  `DATA_REVERSE_PROXY_ACK=tls-terminating-reverse-proxy`;
+  non-loopback plain HTTP is refused.
+- Accuracy: `python accuracy.py --help` cross-checks stored data
+  against an independent reference file and writes an error report;
+  live SEC checks require your real `DATA_USER_AGENT` contact email.

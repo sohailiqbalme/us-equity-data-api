@@ -1,4 +1,4 @@
-# Evidence contract — US Equity Data API 0.6.0
+# Evidence contract — US Equity Data API 0.7.0
 
 Use the separate service server-to-server. Keep raw inputs, retrieval time
 and reporting periods distinct. All URLs below use the authenticated local

@@ -230,15 +230,60 @@ def run(tmp):
             "provider permission gate",
         )
         check(
-            get("/v1/stocks/TEST/market/prices?start=2025-01-05&end=2025-01-02", 422)[
+            get("/v1/stocks/TEST/market/prices?provider=archive&start=2025-01-05&end=2025-01-02", 422)[
                 "detail"
             ]
             == "INVALID_PERIOD",
             "reversed dates",
         )
         check(
-            get("/v1/stocks/TEST/market/actions", 404)["detail"] == "NO_OBSERVATIONS",
+            get("/v1/stocks/TEST/market/actions?provider=archive", 404)["detail"] == "NO_OBSERVATIONS",
             "no inferred corporate actions",
+        )
+        # Provider pinning: no silent default on market/universe reads.
+        check(
+            client.get("/v1/stocks/TEST/market/prices").status_code == 422,
+            "market provider must be pinned",
+        )
+        check(
+            client.get("/v1/universe/2025-01-02").status_code == 422,
+            "universe provider must be pinned",
+        )
+        combined = get(
+            "/v1/stocks/TEST/combined/prices"
+            "?start=2025-01-01&end=2025-01-31"
+        )
+        check(
+            combined["provider"] == "combined"
+            and combined["providers_included"] == ["archive", "dolt", "apple"]
+            and combined["usage_scope"] == "research"
+            and combined["valuation_eligible"] is False
+            and combined["missing_reason"],
+            "combined semantics and licence scope explicit",
+        )
+        price_page = get(path)
+        row0 = price_page["data"][0]
+        check(
+            row0["volume"] == 240
+            and isinstance(row0["volume"], int)
+            and row0["currency"] == "USD"
+            and row0["exchange_mic"] is None
+            and row0["exchange_mic_missing_reason"]
+            and price_page["source_url"]
+            and price_page["freshness"]
+            and price_page["completeness"]
+            and price_page["content_sha256"]
+            and price_page["display_rights"],
+            "price row surfacing and provenance envelope",
+        )
+        check(
+            get("/v1/companies/0000000001/filings", 404)["detail"]["code"]
+            == "NOT_INGESTED",
+            "CIK filings honest 404 when not ingested",
+        )
+        check(
+            client.get("/v1/companies/not-a-cik/filings").status_code == 422,
+            "CIK filings invalid CIK rejected",
         )
         stop(proc)
         del env["DATA_API_KEY"]
@@ -258,10 +303,10 @@ def run(tmp):
         env["DATA_API_KEY"] = key
         proc = start()
         if "--audit" in sys.argv:
-            summary = get("/v1/universe/2026-12-31?limit=1")["summary"]
+            summary = get("/v1/universe/2026-12-31?provider=archive&limit=1")["summary"]
             symbols = set()
             for offset in range(0, summary["listings"], 1000):
-                page = get(f"/v1/universe/2026-12-31?limit=1000&offset={offset}")
+                page = get(f"/v1/universe/2026-12-31?provider=archive&limit=1000&offset={offset}")
                 if page["summary"] != summary:
                     raise AssertionError("inconsistent coverage")
                 symbols.update(r["symbol"] for r in page["rows"])
@@ -275,7 +320,7 @@ def run(tmp):
                 == summary["listings"],
                 "coverage reconciliation",
             )
-            a = get("/v1/stocks/AAPL/market/prices?start=2026-06-01&end=2026-06-30")
+            a = get("/v1/stocks/AAPL/market/prices?provider=archive&start=2026-06-01&end=2026-06-30")
             check(
                 "2026-06-22" in a["quarantined_dates"]
                 and not any(r["date"] == "2026-06-22" for r in a["data"]),
@@ -286,12 +331,12 @@ def run(tmp):
                 "research provenance",
             )
             check(
-                get("/v1/stocks/MSFT/market/prices?start=2025-01-01")["data"][0]["open"]
+                get("/v1/stocks/MSFT/market/prices?provider=archive&start=2025-01-01")["data"][0]["open"]
                 is None,
                 "MSFT missing open",
             )
             check(
-                {r["type"] for r in get("/v1/stocks/AAPL/market/actions")["data"]}
+                {r["type"] for r in get("/v1/stocks/AAPL/market/actions?provider=archive")["data"]}
                 == {"dividend", "split"},
                 "historical actions",
             )

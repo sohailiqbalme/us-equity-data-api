@@ -30,6 +30,150 @@ RULES = NORMALIZER
 VERIFICATION = "local content digest and replay only; origin not authenticated"
 ACCESSION_RE = re.compile(r"\d{10}-\d{2}-\d{6}")
 
+# Licence / scope contract, consumer-neutral. Every data response
+# carries these fields so no consumer has to infer rights from the
+# endpoint it happened to call. usage_scope defaults to "research";
+# "academic" and "internal" are the other allowed values. This API
+# grants no display, redistribution, valuation or live-use rights:
+# the source's own terms govern, and one source (Massive) is hidden
+# entirely until the operator asserts display authorization.
+USAGE_SCOPE_DEFAULT = "research"
+USAGE_SCOPES_ALLOWED = ["research", "academic", "internal"]
+NO_LIVE_USE_BOUNDARY = (
+    "Research, academic or internal use only. Not for live trading, "
+    "valuation, display or redistribution; valuation_eligible is "
+    "always false and no display rights are granted by this API. "
+    "The source's own licence terms govern any further use."
+)
+PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
+# provider=combined is an explicit opt-in merge of these providers
+# (plus "massive" only when display authorization is asserted); rows
+# are never silently merged or deduplicated across providers, and
+# each row keeps its own provider field.
+COMBINED_PROVIDERS = ("archive", "dolt", "apple")
+
+
+def providers_included(provider):
+    """Provider set a pinned provider value reads from."""
+    if provider == "combined":
+        names = list(COMBINED_PROVIDERS)
+        if os.getenv("MASSIVE_DISPLAY_AUTHORIZED") == "yes":
+            names.append("massive")
+        return names
+    return [provider]
+
+
+def display_rights_for(source=None, provider=None):
+    """Display-rights status for one source/provider, never inferred."""
+    if provider == "massive" or _hostname(source) == "api.massive.com":
+        if os.getenv("MASSIVE_DISPLAY_AUTHORIZED") == "yes":
+            return "operator_authorized"
+        return "permission_required"
+    return "not_granted_by_this_api"
+
+
+def licence_fields(source=None, provider=None):
+    return {
+        "usage_scope": USAGE_SCOPE_DEFAULT,
+        "usage_scopes_allowed": list(USAGE_SCOPES_ALLOWED),
+        "display_rights": display_rights_for(source, provider),
+        "valuation_eligible": False,
+        "live_use_allowed": False,
+        "usage_boundary": NO_LIVE_USE_BOUNDARY,
+    }
+
+
+def completeness_fields(complete, incomplete_partitions=None, reason=None):
+    """Completeness block: True/False, or None when not asserted."""
+    if complete is None:
+        status = "unknown"
+    elif complete:
+        status = "complete"
+    else:
+        status = "incomplete"
+    return {
+        "complete": complete,
+        "status": status,
+        "incomplete_partitions": incomplete_partitions or [],
+        "reason": reason,
+    }
+
+
+def _integer_volume(value):
+    """Integer volume when the reported value is integral, else as-is."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    try:
+        from decimal import Decimal, InvalidOperation
+
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return value
+    if number == number.to_integral_value():
+        return int(number)
+    return value
+
+
+# Price-row fields the data layer may or may not report yet. The API
+# surfaces each one explicitly: the reported value when present, or
+# null plus a "<field>_missing_reason" when absent, so consumers can
+# tell "not reported" apart from a field that does not exist.
+_PRICE_SURFACE_FIELDS = ("currency", "exchange_mic", "instrument_id")
+
+
+def surface_price_fields(row):
+    """Return a copy of a price row with the contract fields surfaced."""
+    if not isinstance(row, dict):
+        return row
+    out = dict(row)
+    for field in _PRICE_SURFACE_FIELDS:
+        if out.get(field) is None:
+            out[field] = None
+            # Respect a data-layer "<field>_reason" when present.
+            out.setdefault(
+                field + "_missing_reason",
+                out.get(field + "_reason") or "not_reported_by_source",
+            )
+        else:
+            out.pop(field + "_missing_reason", None)
+    if out.get("source_last_available") is None and out.get(
+        "source_last_available_date"
+    ):
+        out["source_last_available"] = out["source_last_available_date"]
+    basis = out.get("adjustment_basis") or out.get("basis")
+    if basis is None:
+        out["adjustment_basis"] = None
+        out.setdefault(
+            "adjustment_basis_missing_reason", "not_reported_by_source"
+        )
+    else:
+        out["adjustment_basis"] = basis
+        out.pop("adjustment_basis_missing_reason", None)
+    if "volume" in out:
+        out["volume"] = _integer_volume(out["volume"])
+    missing = out.get("missing")
+    if out.get("open") is None and "open" in out:
+        if not out.get("open_null_reason"):
+            out["open_null_reason"] = (
+                "open_not_reported_by_source"
+                if isinstance(missing, list) and "open" in missing
+                else "open_missing_reason_not_reported"
+            )
+    elif "open" in out:
+        out.setdefault("open_null_reason", None)
+    if not out.get("missing_reason"):
+        if isinstance(missing, list) and missing:
+            out["missing_reason"] = "missing_fields:" + ",".join(
+                str(m) for m in missing
+            )
+        elif out.get("open") is None and "open" in out:
+            out["missing_reason"] = out.get("open_null_reason")
+        else:
+            out["missing_reason"] = None
+    return out
+
 # Bounded replay cache: key binds kind+identity+digest+raw hash+body
 # hash, so any tampering with raw or body misses and replays (and
 # then mismatches). A hit only proves this exact raw+body pair already
@@ -157,12 +301,28 @@ def verified_read(kind, key):
                 _cache.popitem(last=False)
     return {
         "source": url,
+        "source_url": url,
+        "sources": [url] if url else [],
         # retrieved_at is the stored retrieval time, None when unknown
         # (local file or pre-migration row); stored_at is save time.
         "retrieved_at": retrieved_at,
+        "retrieved_at_missing_reason": (
+            None if retrieved_at else "retrieval_time_not_recorded"
+        ),
         "stored_at": stamp,
+        "source_last_available": stamp,
+        "missing_reason": None,
         "source_revision": revision,
         "source_sha256": digest,
+        "content_sha256": digest,
+        # Snapshot integrity is verified by replay; whether the
+        # source's own coverage was complete is not asserted here.
+        "completeness": completeness_fields(
+            None,
+            reason="snapshot integrity verified; source coverage "
+            "completeness not asserted",
+        ),
+        **licence_fields(url),
         "data": data,
         "evidence": {
             "dataset": kind,
@@ -173,6 +333,9 @@ def verified_read(kind, key):
             "source_replayed": True,
             "verification": VERIFICATION,
             "rights": "private research, display rights not inferred",
+            "usage_scope": USAGE_SCOPE_DEFAULT,
+            "display_rights": display_rights_for(url),
+            "valuation_eligible": False,
         },
     }
 
@@ -271,11 +434,30 @@ def receipt(digest):
     if normalizer is None and batches:
         normalizer = batches[0][5]
         revision = batches[0][6]
+    all_sources = sorted(
+        {
+            url
+            for url in (
+                [row[0] for row in archive_rows]
+                + ([version[0]] if version else [])
+                + [row[3] for row in batches]
+            )
+            if isinstance(url, str) and url
+        }
+    )
     result = {
         "sha256": digest,
+        "content_sha256": digest,
         "source": source,
+        "source_url": source,
+        "sources": all_sources,
         "first_stored_at": first,
         "retrieved_at": retrieved_at,
+        "retrieved_at_missing_reason": (
+            None if retrieved_at else "retrieval_time_not_recorded"
+        ),
+        "source_last_available": first,
+        "missing_reason": None,
         "source_revision": revision,
         "bytes": len(raw),
         "dataset": dataset,
@@ -284,10 +466,21 @@ def receipt(digest):
         "verified": True,
         "verification": VERIFICATION,
         "normalizer": normalizer or LEGACY_NORMALIZER,
+        **licence_fields(source),
     }
     if batches and batches[0][7] is not None:
         result["complete"] = bool(batches[0][7])
         result["rejected"] = batches[0][8] or 0
+        result["completeness"] = completeness_fields(
+            result["complete"],
+            reason=None
+            if result["complete"]
+            else "partition certified incomplete; rejected rows excluded",
+        )
+    else:
+        result["completeness"] = completeness_fields(
+            None, reason="no partition completeness record for this receipt"
+        )
     host = _hostname(source)
     if host == "dolthub.com" or host.endswith(".dolthub.com"):
         result["pages"] = _dolt_pages(raw)
@@ -386,12 +579,27 @@ def sec_facts(doc, taxonomy, tag, unit):
                 "traceable": traceable,
             }
         )
+    untraceable = sum(1 for item in items if not item["traceable"])
     return {
         "concept": tag,
         "taxonomy": taxonomy,
         "source": doc["source"],
+        "source_url": doc.get("source_url") or doc["source"],
+        "sources": doc.get("sources") or [doc["source"]],
         "retrieved_at": doc["retrieved_at"],
+        "retrieved_at_missing_reason": doc.get("retrieved_at_missing_reason"),
         "stored_at": doc.get("stored_at"),
+        "source_last_available": doc.get("stored_at"),
+        "source_sha256": doc.get("source_sha256"),
+        "content_sha256": doc.get("source_sha256"),
+        "completeness": completeness_fields(
+            untraceable == 0,
+            reason=None
+            if untraceable == 0
+            else f"{untraceable} fact(s) not traceable to a filing",
+        ),
+        "missing_reason": None if items else "concept_reported_with_no_values",
+        **licence_fields(doc.get("source")),
         "data": items,
     }
 
@@ -427,14 +635,20 @@ def market_record(row):
         locator["page"] = r["source_page"]
     if "source_id" in r:
         locator["id"] = r["source_id"]
+    surfaced = surface_price_fields(r) if kind == "prices" else dict(r)
+    if kind != "prices":
+        surfaced.setdefault("missing_reason", None)
     record = {
-        **r,
+        **surfaced,
         "provider": provider,
         "source": source,
+        "source_url": source,
         "digest": digest,
+        "content_sha256": digest,
         "retrieved_at": stamp,
         "stored_at": stamp,
         "source_revision": revision,
+        **licence_fields(source, provider),
         "evidence": {
             "receipt": pointer(digest),
             "locator": locator,
@@ -453,12 +667,24 @@ def market_record(row):
             ),
             "verification": VERIFICATION,
             "rights": "research only",
+            "usage_scope": USAGE_SCOPE_DEFAULT,
+            "display_rights": display_rights_for(source, provider),
             "valuation_eligible": False,
         },
     }
     if complete is not None:
         record["complete"] = bool(complete)
         record["evidence"]["complete"] = bool(complete)
+        record["completeness"] = completeness_fields(
+            bool(complete),
+            reason=None
+            if complete
+            else "partition certified incomplete; rejected rows excluded",
+        )
+    else:
+        record["completeness"] = completeness_fields(
+            None, reason="partition completeness not recorded for this row"
+        )
     return record
 
 
@@ -537,16 +763,25 @@ def certified(db, names):
     return None
 
 
-def all_observations(
-    symbol, kind, start, end, provider="combined", limit=None, offset=0
-):
+def all_observations(symbol, kind, start, end, provider=None, limit=None, offset=0):
     """Return (rows, total, meta) for one symbol/kind/period.
 
-    Pagination is applied in SQL. meta carries completeness:
-    {"complete": bool, "incomplete_partitions": [...]}. Contributing
+    The provider must be pinned explicitly by the caller: there is
+    no default, and "combined" (an explicit merge of
+    COMBINED_PROVIDERS, rows kept per-provider) is only read when
+    requested by name. Pagination is applied in SQL. meta carries
+    completeness for the whole query, not just the returned page:
+    {"complete": bool, "incomplete_partitions": [...],
+    "provider": ..., "providers_included": [...]}. Contributing
     partitions that are unverified or digest-mismatched 503; verified
-    but incomplete partitions are served with the flag visible.
+    but incomplete partitions are flagged in meta (the API layer
+    rejects them by default; see include_incomplete).
     """
+    if provider not in PROVIDERS:
+        raise ValueError(
+            "provider must be pinned explicitly to one of: "
+            + ", ".join(PROVIDERS)
+        )
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError("offset must be a non-negative integer")
     if offset > 10**9:
@@ -558,15 +793,15 @@ def all_observations(
         or limit > 100000
     ):
         raise ValueError("limit must be an integer in 1..100000")
-    names = ["archive", "dolt", "apple"] if provider == "combined" else [provider]
-    if (provider == "massive" or provider == "combined") and os.getenv(
-        "MASSIVE_DISPLAY_AUTHORIZED"
-    ) == "yes":
-        if "massive" not in names:
-            names.append("massive")
-    elif provider == "massive":
+    names = providers_included(provider)
+    if provider == "massive" and os.getenv("MASSIVE_DISPLAY_AUTHORIZED") != "yes":
         raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
-    meta = {"complete": True, "incomplete_partitions": []}
+    meta = {
+        "complete": True,
+        "incomplete_partitions": [],
+        "provider": provider,
+        "providers_included": list(names),
+    }
     db = _readonly()
     if db is None:
         return [], 0, meta
@@ -621,6 +856,44 @@ def all_observations(
                 ).fetchall()
             else:
                 rows = db.execute(sql, params).fetchall()
+            # Completeness covers every partition matching the query,
+            # not only the returned page: an incomplete partition on
+            # a later page must not make page 1 look complete.
+            all_keys = sorted(
+                {
+                    tuple(r)
+                    for r in db.execute(
+                        "SELECT DISTINCT o.provider,o.kind,o.partition "
+                        "FROM observations o JOIN batches b "
+                        "USING(provider,kind,partition) WHERE " + where,
+                        params,
+                    )
+                }
+            )
+            all_status = check_partitions(db, all_keys)
+            for key in all_keys:
+                entry = all_status[key]
+                verified_ok = (
+                    entry["exists"]
+                    and entry["verified"]
+                    and entry["digest_match"]
+                )
+                if verified_ok and entry["complete"]:
+                    continue
+                meta["complete"] = False
+                meta["incomplete_partitions"].append(
+                    {
+                        "provider": key[0],
+                        "kind": key[1],
+                        "partition": key[2],
+                        "rejected": entry["rejected"],
+                        "reason": (
+                            "partition_incomplete"
+                            if verified_ok
+                            else "partition_unverified"
+                        ),
+                    }
+                )
             contributing = sorted({(r[4], r[6], r[5]) for r in rows})
             status = check_partitions(db, contributing)
             for key in contributing:
@@ -628,16 +901,6 @@ def all_observations(
                 # Missing verification (e.g. payload tamper fired the
                 # invalidate trigger) or digest mismatch: do not serve.
                 require(entry["exists"] and entry["verified"] and entry["digest_match"])
-                if not entry["complete"]:
-                    meta["complete"] = False
-                    meta["incomplete_partitions"].append(
-                        {
-                            "provider": key[0],
-                            "kind": key[1],
-                            "partition": key[2],
-                            "rejected": entry["rejected"],
-                        }
-                    )
                 # Raw bytes: versions by digest, legacy batches.raw fallback.
                 raw = None
                 if table_columns(db, "versions"):

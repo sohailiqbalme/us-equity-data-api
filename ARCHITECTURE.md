@@ -135,3 +135,5 @@ survive that migration unchanged.
 - No redistribution of provider data beyond each provider's terms
   (see NOTICE); each operator collects their own data with their own
   credentials and contact details.
+
+0.7.0 contract hardening: pinned providers, incomplete-partition rejection by default, typed price rows with identity/adjustment/missing-reason fields, licence/provenance envelope on every response, CIK-keyed filings, TLS-or-loopback serving, accuracy cross-check tooling. Stage 2 triggers unchanged.

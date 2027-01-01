@@ -35,7 +35,7 @@ class ProofTests(unittest.TestCase):
             ],
         }
         market.archive("TEST", 2025, json.dumps(data).encode())
-        url = "/v1/stocks/TEST/market/prices"
+        url = "/v1/stocks/TEST/market/prices?provider=archive"
         res = self.client.get(url).json()["data"][0]
         self.assertTrue(self.client.get(res["evidence"]["receipt"]).json()["verified"])
         with ingest.connect() as db:

@@ -105,3 +105,5 @@ research. It does not recommend buying, selling, or holding any security,
 and its output must not be presented as investment advice or as an official
 market record. Coverage and accuracy limits are stated in README.md and
 RELEASE.md.
+
+Usage scope: research (default), academic, and internal use. Display rights are per source and are not granted by this API unless stated (display_rights field); valuation_eligible and live_use_allowed remain false until rights are granted.
