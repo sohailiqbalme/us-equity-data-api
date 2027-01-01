@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 1.2.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 1.3.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -84,7 +84,7 @@ cp .env.example .env
 # DATA_USER_AGENT="Your Project Name you@example.com"  (your real email, SEC fair access)
 # optional: MASSIVE_API_KEY, TWELVE_DATA_API_KEY (your own accounts)
 python -m us_equity_data_api serve            # API on DATA_HOST:DATA_PORT (loopback default)
-python -m us_equity_data_api collect --source sec|massive|twelvedata|all
+python -m us_equity_data_api collect --source sec|massive|twelvedata|peers|all
 ```
 
 `.env.example` documents every variable with fake values only; `.env`
@@ -354,7 +354,7 @@ adds it, the two workflow-content tests skip with that reason (so the
 pushed-repo suite stays green); when the file is present they assert
 its content as before.
 
-Accuracy status (1.2.0): **no live result published; live accuracy
+Accuracy status (1.3.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
 tool (`python -m us_equity_data_api.accuracy`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
@@ -463,7 +463,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (1.2.0)
+## Contract notes (1.3.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
@@ -491,8 +491,16 @@ its output must not be presented as an official market record.
   companies; `candidate_universe` in the response states that scope
   with counts (including directory companies with no stored
   submissions, which cannot be classified). To widen the candidate
-  set, ingest submissions for more CIKs. See
-  `docs/FIELD-INVENTORY.md` §8.
+  set, ingest submissions for more CIKs with the resumable,
+  directory-driven bulk collector:
+  `python -m us_equity_data_api collect --source peers --dry-run`
+  (plan only), then `--limit 500` batches (stored submissions are
+  skipped, so rerunning resumes; `--offset`, `--refresh`,
+  `--delay-seconds` >= 0.1). Candidate universe = directory CIKs
+  with a stored submissions snapshot carrying an SIC code; the
+  command prints that definition with before/after counts. A full
+  ~10k-CIK universe takes hours at SEC fair-access pacing — batch
+  it. See `docs/FIELD-INVENTORY.md` §8.
 - Serving: `python -m us_equity_data_api.serve` binds loopback. Remote serving requires
   TLS (`DATA_TLS_CERT` + `DATA_TLS_KEY`) or a TLS-terminating reverse
   proxy acknowledged via
@@ -534,3 +542,28 @@ its output must not be presented as an official market record.
   normalizer version when normalization/validation semantics
   change); until then the affected data may fail verification or be
   withheld rather than served as verified.
+
+- Reject reasons (1.3.0): every reject surface carries the triple
+  `reject_reasons` (sorted codes), `reject_reason_counts`
+  (`{code: count}`) and `reject_reason_records`
+  (`[{code, count, example?, field?}]`, safe locators only, never
+  raw payloads/secrets); schema also on `GET /v1/status` as
+  `reject_reason_record_schema`.
+- Source unavailable (1.3.0): a failed collector attempt (e.g.
+  notices HTTP 403) is recorded and surfaces in the API —
+  `source_unavailable` on `/v1/status` entries and top level, and
+  on `/v1/data/{dataset}/{key}` (404 with
+  `error_code=SOURCE_UNAVAILABLE` when nothing is stored; stale
+  snapshots served flagged incomplete). Never a silent empty.
+- Bundle facts (1.3.0): the facts section is complete when the
+  snapshot is present with completeness stated; unreported or
+  ambiguous statement slots are listed in `gap_reasons` /
+  `data.statement_gaps` with `data.slots_complete=false`, not
+  hidden and not fabricated. `data_complete` remains the stricter
+  all-sections reading.
+- Statements (1.3.0): wider generic alias registry (banks,
+  insurers, retail, energy, tech; us-gaap/ifrs-full/dei),
+  latest-FY period selection by period end (comparatives and
+  Q4/YTD never mistaken for the annual period), unit-kind
+  discipline, summed aliases only within one filing/period/unit,
+  ambiguous totals fail closed, slot provenance preserved.

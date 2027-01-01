@@ -7,7 +7,7 @@ Commands:
       for --healthcheck), then delegate to serve.py's logic with all
       extra arguments passed through unchanged.
 
-  collect --source sec|massive|twelvedata|all [extra args...]
+  collect --source sec|peers|massive|twelvedata|all [extra args...]
       Load .env, validate the names that source requires (errors
       list NAMES only, never values), then run the existing
       collector as a child process inheriting the loaded
@@ -17,6 +17,16 @@ Commands:
                    extra args replace that default and pass through
                    to ingest.py (e.g. ``collect --source sec MSFT``,
                    ``collect --source sec --year 2026``).
+        peers      peers_universe.py: bulk-ingest SEC submissions
+                   for stored-directory CIKs without one yet,
+                   widening the same-SIC peers candidate universe
+                   (directory CIKs with stored submissions + SIC).
+                   Extra args pass through (e.g. ``--limit 500``,
+                   ``--offset 500``, ``--refresh``, ``--dry-run``);
+                   stored CIKs are skipped by default, so reruns
+                   resume. ``--dry-run``/``--help`` need no
+                   DATA_USER_AGENT (no network); real runs validate
+                   it by name only, like sec.
         massive    market.py --massive START END (grouped daily
                    path). Extra args: two dates, a full
                    ``--massive START END``, or nothing for the
@@ -46,6 +56,7 @@ _PACKAGE_DIR = Path(__file__).resolve().parent
 # Names each source requires before any collector (or network) runs.
 _REQUIRED = {
     "sec": ("DATA_USER_AGENT",),
+    "peers": ("DATA_USER_AGENT",),
     "massive": ("MASSIVE_API_KEY", "MASSIVE_AUTHORIZED"),
     "twelvedata": ("TWELVE_DATA_API_KEY",),
     "all": ("DATA_USER_AGENT",),
@@ -54,6 +65,7 @@ _REQUIRED = {
 
 _CHILD_MODULES = {
     "ingest.py": "us_equity_data_api.collectors.sec",
+    "peers_universe.py": "us_equity_data_api.collectors.peers_universe",
     "market.py": "us_equity_data_api.collectors.market",
     "twelvedata.py": "us_equity_data_api.collectors.twelvedata",
     "refresh.py": "us_equity_data_api.refresh",
@@ -71,6 +83,10 @@ def _collect_sec(extra):
         return _run_child("ingest.py", extra)
     symbols = os.environ.get("SYMBOLS", "AAPL").split()
     return _run_child("ingest.py", ["--directory", "--", *symbols])
+
+
+def _collect_peers(extra):
+    return _run_child("peers_universe.py", extra)
 
 
 def _collect_massive(extra):
@@ -130,8 +146,9 @@ def _collect_parser():
     )
     parser.add_argument(
         "--source", required=True,
-        choices=("sec", "massive", "twelvedata", "all"),
-        help="sec=ingest.py, massive=market.py grouped path, "
+        choices=("sec", "peers", "massive", "twelvedata", "all"),
+        help="sec=ingest.py, peers=peers_universe.py bulk "
+             "submissions ingest, massive=market.py grouped path, "
              "twelvedata=twelvedata.py if present, all=refresh.py cycle",
     )
     return parser
@@ -166,12 +183,15 @@ def main(argv=None):
 
             return serve_module.main(extra)
         # collect
-        if source == "twelvedata":
-            _validate_source(source)
-            return _collect_twelvedata(extra)
+        if source == "peers" and {"--dry-run", "--help", "-h"} & set(extra):
+            # Plan/help only: no network runs, so no credential is
+            # required; the child still validates before fetching.
+            return _collect_peers(extra)
         _validate_source(source)
         if source == "sec":
             return _collect_sec(extra)
+        if source == "peers":
+            return _collect_peers(extra)
         if source == "massive":
             return _collect_massive(extra)
         if source == "twelvedata":

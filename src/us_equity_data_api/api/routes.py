@@ -311,6 +311,25 @@ def _enrich_doc(doc, kind, key=None, complete=None, completeness_reason=None):
             _job_status(kind, key) if key is not None else None,
         )
     doc["stale"] = doc["freshness"].get("stale")
+    if any(
+        key in doc
+        for key in (
+            "reject_reasons", "reject_reason_counts",
+            "reject_reason_records",
+        )
+    ):
+        doc.update(_reject_fields(doc))
+        _normalize_reject_surfaces(doc.get("completeness"))
+    if key is not None:
+        # A failed source-unavailable refresh is visible on the
+        # data response itself, not only in collector exit/status.
+        record = _source_unavailable(
+            kind, key, last_success=doc.get("stored_at")
+        )
+        doc["source_unavailable"] = record
+        doc["source_unavailable_reason"] = (
+            record["reason"] if record else None
+        )
     if complete is not None or "completeness" not in doc:
         doc["completeness"] = completeness_fields(
             complete, reason=completeness_reason
@@ -407,12 +426,11 @@ def _observations(symbol, kind, start, end, provider, limit, offset):
         meta = meta if isinstance(meta, dict) else {}
         return rows, total, {
             "complete": bool(meta.get("complete", True)),
-            "incomplete_partitions": meta.get("incomplete_partitions") or [],
-            "rejected": meta.get("rejected", 0),
-            "reject_reasons": meta.get("reject_reasons", []),
-            "reject_reason_counts": meta.get(
-                "reject_reason_counts", {}
+            "incomplete_partitions": _normalize_reject_surfaces(
+                meta.get("incomplete_partitions") or []
             ),
+            "rejected": meta.get("rejected", 0),
+            **_reject_fields(meta),
             "missing_reason": meta.get("missing_reason"),
             "providers_included": meta.get("providers_included")
             or providers_included(provider),
@@ -424,6 +442,7 @@ def _observations(symbol, kind, start, end, provider, limit, offset):
             "rejected": 0,
             "reject_reasons": [],
             "reject_reason_counts": {},
+            "reject_reason_records": [],
             "missing_reason": (
                 None if result
                 else "no_observations_for_provider_in_range"
@@ -1682,6 +1701,71 @@ def _job_status(dataset, key):
     return row[0] if row else None
 
 
+def _job_row(dataset, key):
+    """(attempted, status) of last refresh for one identity."""
+    try:
+        with closing(_connect(readonly=True)) as db:
+            row = db.execute(
+                "SELECT attempted,status FROM jobs "
+                "WHERE dataset=? AND identity=?",
+                (dataset, key),
+            ).fetchone()
+    except (FileNotFoundError, sqlite3.Error):
+        return None, None
+    return (row[0], row[1]) if row else (None, None)
+
+
+def _source_unavailable(dataset, identity, status=None,
+                        recorded_at=None, last_success=None):
+    """Structured source-unavailable record for one dataset/key.
+
+    Reads the jobs row the collector persisted (see
+    sec.record_source_unavailable) unless status/recorded_at are
+    already in hand. Returns None when the last attempt did not
+    fail source-unavailable. Shape: {dataset, identity, code,
+    reason, http_status, recorded_at, last_success}; only the
+    sanitized reason code is surfaced, never upstream text.
+    """
+    if status is None:
+        recorded_at, status = _job_row(dataset, identity)
+    return ingest.source_unavailable_record(
+        dataset, identity, status,
+        recorded_at=recorded_at, last_success=last_success,
+    )
+
+
+def _reject_fields(source):
+    """Standard reject triple from any surface dict (sec schema)."""
+    return ingest.normalize_reject_fields(source)
+
+
+def _normalize_reject_surfaces(obj, _depth=0):
+    """Add reject_reason_records wherever reject fields surface.
+
+    Walks small contract structures (incomplete partitions,
+    completeness layers, summaries) -- never data rows -- and
+    makes every dict carrying reject_reasons/counts also carry
+    consistent reject_reason_records. Mutates and returns obj.
+    """
+    if _depth > 12:
+        return obj
+    if isinstance(obj, dict):
+        if any(
+            key in obj
+            for key in (
+                "reject_reasons", "reject_reason_counts",
+                "reject_reason_records",
+            )
+        ):
+            obj.update(_reject_fields(obj))
+        for value in obj.values():
+            _normalize_reject_surfaces(value, _depth + 1)
+    elif isinstance(obj, list):
+        for value in obj:
+            _normalize_reject_surfaces(value, _depth + 1)
+    return obj
+
+
 def _market_freshness(kind, provider, now=None):
     """Freshness from the latest batch observed for provider/kind.
 
@@ -1942,6 +2026,12 @@ def status(
                     "source_unavailable_reason": (
                         source_unavailable_reason
                     ),
+                    "source_unavailable": _source_unavailable(
+                        ds, identity,
+                        status=last_status,
+                        recorded_at=attempted,
+                        last_success=fetched,
+                    ),
                     "rejected": len(quarantined_reasons),
                     **reject_fields,
                     "completeness": completeness_fields(
@@ -2102,6 +2192,17 @@ def status(
         "row_counts": row_counts,
         "datasets": page,
         "market": market_entries,
+        # Every dataset whose last attempt failed
+        # source-unavailable (whole inventory, not just the
+        # page), with the sanitized reason/http_status/recorded_at.
+        "source_unavailable": [
+            entry["source_unavailable"]
+            for entry in entries
+            if entry["source_unavailable"]
+        ],
+        "reject_reason_record_schema": (
+            ingest.REJECT_REASON_RECORD_SCHEMA
+        ),
         **_envelope(
             sources=all_sources,
             retrieved_at=latest_success,
@@ -2839,7 +2940,47 @@ def dataset_rows(
 ):
     if dataset not in DATASETS:
         raise HTTPException(404, "UNKNOWN_DATASET")
-    doc = _read(dataset, key)  # rights-checked in core
+    try:
+        doc = _read(dataset, key)  # rights-checked in core
+    except HTTPException as exc:
+        # No snapshot to serve: if the last collector attempt
+        # failed source-unavailable (e.g. notices HTTP 403), the
+        # 404 states that reason structurally instead of a bare
+        # NOT_INGESTED, so API consumers see why data is absent.
+        if exc.status_code == 404:
+            record = _source_unavailable(dataset, key)
+            if record:
+                raise HTTPException(
+                    404,
+                    {
+                        "code": "NOT_INGESTED",
+                        "error_code": "SOURCE_UNAVAILABLE",
+                        "dataset": dataset,
+                        "identity": key,
+                        "complete": False,
+                        "missing_reason": record["reason"],
+                        "source_unavailable_reason": record["reason"],
+                        "source_unavailable": record,
+                        "completeness": completeness_fields(
+                            False,
+                            reason=record["reason"],
+                            layers={
+                                "snapshot_integrity": {
+                                    "complete": False,
+                                    "missing_reason": (
+                                        "no_snapshot_stored"
+                                    ),
+                                },
+                                "source_availability": {
+                                    "complete": False,
+                                    "missing_reason": record["reason"],
+                                    "source_unavailable": record,
+                                },
+                            },
+                        ),
+                    },
+                ) from None
+        raise
     rows = doc.get("data")
     if not isinstance(rows, list):
         raise HTTPException(400, "Use the issuer endpoints")
@@ -2955,6 +3096,33 @@ def dataset_rows(
     doc["freshness"] = _freshness_block(
         dataset, doc.get("stored_at"), _job_status(dataset, key)
     )
+    record = _source_unavailable(
+        dataset, key, last_success=doc.get("stored_at")
+    )
+    if record:
+        # Reason visible on the dataset response itself (not
+        # only collector exit / status): structured record plus
+        # missing_reason/completeness when the served snapshot
+        # is stale, so it never reads as a clean complete read.
+        doc["source_unavailable"] = record
+        doc["source_unavailable_reason"] = record["reason"]
+        if doc["freshness"].get("stale"):
+            if not doc.get("missing_reason"):
+                doc["missing_reason"] = record["reason"]
+            doc["complete"] = False
+            prior = doc.get("completeness") or {}
+            layers = dict(prior.get("layers") or {})
+            layers["source_availability"] = {
+                "complete": False,
+                "missing_reason": record["reason"],
+                "source_unavailable": record,
+            }
+            doc["completeness"] = completeness_fields(
+                False,
+                prior.get("incomplete_partitions") or [],
+                record["reason"],
+                layers=layers,
+            )
     return _enrich_doc(doc, dataset, key)
 
 
@@ -3162,6 +3330,12 @@ def universe(
         incomplete_details = (
             incomplete if isinstance(incomplete, list) else []
         )
+    # Standard reject triple everywhere it surfaces in the audit
+    # summary (top level, per-partition details, layers).
+    _normalize_reject_surfaces(summary)
+    _normalize_reject_surfaces(incomplete_details)
+    if isinstance(incomplete, list):
+        _normalize_reject_surfaces(incomplete)
     _reject_incomplete(
         complete, incomplete_details, include_incomplete,
         missing_reason=summary.get("missing_reason"),
@@ -3219,10 +3393,7 @@ def universe(
         "incomplete_partitions": incomplete,
         "incomplete_partition_details": incomplete_details,
         "rejected": summary.get("rejected", 0),
-        "reject_reasons": summary.get("reject_reasons", []),
-        "reject_reason_counts": summary.get(
-            "reject_reason_counts", {}
-        ),
+        **_reject_fields(summary),
         "completeness_layers": summary.get("completeness_layers"),
         "rows": page,
         **_identity_summary(page, index),
@@ -3368,8 +3539,7 @@ def _market_response(
         "complete": meta["complete"],
         "incomplete_partitions": meta["incomplete_partitions"],
         "rejected": meta.get("rejected", 0),
-        "reject_reasons": meta.get("reject_reasons", []),
-        "reject_reason_counts": meta.get("reject_reason_counts", {}),
+        **_reject_fields(meta),
         "last_observation": last,
         "as_of": end,
         "quarantined_dates": quarantined,
@@ -3404,10 +3574,7 @@ def _market_response(
                 "partition": {
                     "complete": meta["complete"],
                     "rejected": meta.get("rejected", 0),
-                    "reject_reasons": meta.get("reject_reasons", []),
-                    "reject_reason_counts": meta.get(
-                        "reject_reason_counts", {}
-                    ),
+                    **_reject_fields(meta),
                 },
             },
         ),
@@ -3692,21 +3859,22 @@ def session_rows(
                                 "kind": kind,
                                 "partition": part,
                                 "rejected": entry.get("rejected", 0),
-                                "reject_reasons": entry.get(
-                                    "reject_reasons", []
-                                ),
-                                "reject_reason_counts": entry.get(
-                                    "reject_reason_counts", {}
-                                ),
-                                "completeness_layers": entry.get(
-                                    "completeness_layers"
+                                **_reject_fields(entry),
+                                "completeness_layers": (
+                                    _normalize_reject_surfaces(
+                                        entry.get(
+                                            "completeness_layers"
+                                        )
+                                    )
                                 ),
                                 "reason": "partition_incomplete",
                             }
                         ]
                 elif "complete" in result:
                     complete = bool(result["complete"])
-                    incomplete = result.get("incomplete_partitions") or []
+                    incomplete = _normalize_reject_surfaces(
+                        result.get("incomplete_partitions") or []
+                    )
         batch = db.execute(
             """SELECT b.digest, COALESCE(v.raw, b.raw), COALESCE(v.source, b.source),
                       vb.normalized, vb.n, b.observed
@@ -3833,6 +4001,20 @@ def session_gaps(
         raise HTTPException(503, "DIRECTORIES_MISSING")
     if not isinstance(report, dict) or not isinstance(report.get("data"), list):
         raise HTTPException(503, "EVIDENCE_MISMATCH")
+    # Reject triple standardized in the embedded report too
+    # (summary/details/layers), without touching data rows.
+    for _key in (
+        "summary", "incomplete_partition_details",
+        "completeness_layers", "reject_reasons",
+        "reject_reason_counts", "reject_reason_records",
+    ):
+        if _key in report:
+            _normalize_reject_surfaces(report[_key])
+    if any(
+        _key in report
+        for _key in ("reject_reasons", "reject_reason_counts")
+    ):
+        report.update(_reject_fields(report))
     report.setdefault("total", len(report["data"]))
     page = []
     for row in report["data"][offset : offset + limit]:
@@ -4250,23 +4432,71 @@ def _bundle_section(
     freshness=None,
     content_sha256=None,
     missing_reason=None,
+    missing_reasons=None,
+    gap_reasons=None,
     source_last_available=None,
     section_status=None,
+    reject_source=None,
 ):
-    # Section completeness is stated truthfully and never forced:
-    # a by-design incomplete section (sector never stored, Fed press
-    # feed is not a statistical series, a statement slot the issuer
-    # does not report) keeps complete=false with its reason. The
-    # bundle-level completeness contract is separate (see
-    # company_bundle): every section present with completeness
-    # stated. section_status is complete / incomplete / unavailable
-    # (snapshot not ingested) / not_applicable.
-    if section_status is None:
-        section_status = "complete" if complete else "incomplete"
+    # Section completeness is stated truthfully and never forced.
+    # Definition (same truthfulness reading as the statements
+    # endpoint): a section is complete when its data is present
+    # and its completeness/gaps are explicitly stated -- by-design
+    # gaps that are named with a reason (sector never stored, a
+    # statement slot the issuer does not report, share-class or
+    # macro-vintage limits) are stated in gap_reasons and do not
+    # by themselves make present, stated data "incomplete".
+    # Sections whose data is absent, unreadable, quarantined, or
+    # identity-incomplete stay complete=false. The bundle-level
+    # contract is separate (see company_bundle): every section
+    # present with completeness stated. section_status is
+    # complete / incomplete / unavailable (snapshot not ingested
+    # or unreadable) / not_applicable, always consistent with
+    # completeness.complete, and every incomplete/unavailable
+    # section carries missing_reason + missing_reasons (never a
+    # silent incomplete).
+    complete = bool(complete)
+    if section_status not in (
+        "complete", "incomplete", "unavailable", "not_applicable"
+    ):
+        section_status = None
+    if complete:
+        section_status = "complete"
+    elif section_status in (None, "complete"):
+        section_status = "incomplete"
+    reasons = []
+    for reason in missing_reasons or []:
+        if isinstance(reason, str) and reason and reason not in reasons:
+            reasons.append(reason)
+    if missing_reason and missing_reason not in reasons:
+        reasons.insert(0, missing_reason)
+    if not complete and not reasons:
+        fallback = (
+            completeness_reason
+            if isinstance(completeness_reason, str)
+            and completeness_reason
+            else "section_incomplete_reason_not_recorded"
+        )
+        reasons = [fallback]
+        missing_reason = fallback
+    if not complete and not missing_reason:
+        missing_reason = reasons[0]
+    if complete:
+        # Present + stated: gaps are reasoned separately, the
+        # section itself is not missing.
+        missing_reason = None
+        reasons = []
+    if not complete and not completeness_reason:
+        completeness_reason = missing_reason
+    gaps = []
+    for reason in gap_reasons or []:
+        if isinstance(reason, str) and reason and reason not in gaps:
+            gaps.append(reason)
     sources = sorted({s for s in (sources or []) if s})
     freshness = freshness or _unknown_freshness("not_recorded")
-    return {
+    section = {
         "data": data,
+        "complete": complete,
         "section_status": section_status,
         "completeness": completeness_fields(
             complete, incomplete_partitions, completeness_reason
@@ -4282,12 +4512,22 @@ def _bundle_section(
             ),
             "content_sha256": content_sha256 or fingerprint(data),
             "missing_reason": missing_reason,
+            "missing_reasons": reasons,
             "source_last_available": source_last_available,
             **licence_fields(sources[0] if sources else None),
         },
         "missing_reason": missing_reason,
+        "missing_reasons": reasons,
+        "gap_reasons": gaps,
         "source_last_available": source_last_available,
     }
+    if reject_source is not None:
+        section.update(_reject_fields(reject_source))
+        section["rejected"] = (
+            reject_source.get("rejected", 0)
+            if isinstance(reject_source, dict) else 0
+        )
+    return section
 
 
 def _missing_section(reason, data=None):
@@ -4300,8 +4540,10 @@ def _missing_section(reason, data=None):
     )
 
 
-def _doc_section(doc, data, kind, key, complete, reason=None, missing=None):
-    return _bundle_section(
+def _doc_section(doc, data, kind, key, complete, reason=None,
+                 missing=None, missing_reasons=None, gap_reasons=None,
+                 section_status=None):
+    section = _bundle_section(
         data,
         complete=complete,
         completeness_reason=reason,
@@ -4312,8 +4554,20 @@ def _doc_section(doc, data, kind, key, complete, reason=None, missing=None):
         ),
         content_sha256=doc.get("source_sha256"),
         missing_reason=missing,
+        missing_reasons=missing_reasons,
+        gap_reasons=gap_reasons,
         source_last_available=doc.get("stored_at"),
+        section_status=section_status,
+        reject_source=doc,
     )
+    record = _source_unavailable(
+        kind, key, last_success=doc.get("stored_at")
+    )
+    section["source_unavailable"] = record
+    section["source_unavailable_reason"] = (
+        record["reason"] if record else None
+    )
+    return section
 
 
 def _try_read(kind, key):
@@ -4398,8 +4652,24 @@ def _facts_summary(doc, sic=None):
             # not-applicable counts; missing/ambiguous does not.
             "complete": bool(slots) and not missing and not ambiguous,
         }
+    statement_gaps = []
+    for name in STATEMENT_SLOTS:
+        stmt = statements[name]
+        for slot in stmt["slots_missing"]:
+            statement_gaps.append(
+                f"statement_slot_not_reported:{name}:{slot}"
+            )
+        for slot in stmt["slots_ambiguous"]:
+            statement_gaps.append(
+                f"statement_slot_ambiguous:{name}:{slot}"
+            )
     return {
+        "snapshot_present": isinstance(data, dict),
+        "facts_map_present": isinstance(
+            data.get("facts"), dict
+        ) if isinstance(data, dict) else False,
         "entity_name": data.get("entityName") if isinstance(data, dict) else None,
+        "cik": data.get("cik") if isinstance(data, dict) else None,
         "taxonomies": taxonomies,
         "total_value_count": total_values,
         "latest_filed": latest_filed,
@@ -4409,6 +4679,13 @@ def _facts_summary(doc, sic=None):
             _shares_outstanding(data) if isinstance(data, dict) else None
         ),
         "statements": statements,
+        # Slot-level truth, stated separately from section
+        # completeness: unreported/ambiguous slots are named
+        # gaps, not fabricated fills.
+        "slots_complete": all(
+            s["complete"] for s in statements.values()
+        ),
+        "statement_gaps": statement_gaps,
     }
 
 
@@ -4556,14 +4833,11 @@ def _bundle_market_summary(tickers, kind, provider):
                             "kind": key[1],
                             "partition": key[2],
                             "rejected": entry.get("rejected", 0),
-                            "reject_reasons": entry.get(
-                                "reject_reasons", []
-                            ),
-                            "reject_reason_counts": entry.get(
-                                "reject_reason_counts", {}
-                            ),
-                            "completeness_layers": entry.get(
-                                "completeness_layers"
+                            **_reject_fields(entry),
+                            "completeness_layers": (
+                                _normalize_reject_surfaces(
+                                    entry.get("completeness_layers")
+                                )
                             ),
                             "reason": "partition_unverified",
                         }
@@ -4575,14 +4849,11 @@ def _bundle_market_summary(tickers, kind, provider):
                             "kind": key[1],
                             "partition": key[2],
                             "rejected": entry.get("rejected", 0),
-                            "reject_reasons": entry.get(
-                                "reject_reasons", []
-                            ),
-                            "reject_reason_counts": entry.get(
-                                "reject_reason_counts", {}
-                            ),
-                            "completeness_layers": entry.get(
-                                "completeness_layers"
+                            **_reject_fields(entry),
+                            "completeness_layers": (
+                                _normalize_reject_surfaces(
+                                    entry.get("completeness_layers")
+                                )
                             ),
                             "reason": "partition_incomplete",
                         }
@@ -4645,6 +4916,15 @@ def _bundle_market_summary(tickers, kind, provider):
         freshness=freshness,
         missing_reason=missing_reason,
         source_last_available=last_date,
+        reject_source={
+            **ingest.merge_reject_reason_counts(
+                incomplete + unverified
+            ),
+            "rejected": sum(
+                item.get("rejected", 0)
+                for item in incomplete + unverified
+            ),
+        },
     )
 
 
@@ -4876,6 +5156,17 @@ def _macro_references():
             "macro", max(retrieved) if retrieved else None
         ),
         missing_reason=missing_reason,
+        gap_reasons=sorted({
+            reason
+            for ref in references
+            for reason in (
+                ref.get("units_missing_reason"),
+                ref.get("frequency_missing_reason"),
+                ref.get("series_id_missing_reason"),
+                ref.get("missing_reason"),
+            )
+            if reason
+        }),
         source_last_available=max(retrieved) if retrieved else None,
     )
 
@@ -5079,8 +5370,21 @@ def company_bundle(
     index = _identity_index()
     tickers, candidates = _cik_candidates(cik_key, index)
     submissions_doc = _try_read("submissions", cik_key)
-    facts_doc = _try_read("facts", cik_key)
-    if not tickers and submissions_doc is None and facts_doc is None:
+    facts_unreadable = False
+    try:
+        facts_doc = _try_read("facts", cik_key)
+    except HTTPException as exc:
+        # A stored-but-unreadable facts snapshot degrades to an
+        # unavailable facts section with a stated reason; it does
+        # not fail the whole bundle or read as not-ingested.
+        if exc.status_code != 503:
+            raise
+        facts_doc = None
+        facts_unreadable = True
+    if (
+        not tickers and submissions_doc is None
+        and facts_doc is None and not facts_unreadable
+    ):
         raise HTTPException(
             404,
             {
@@ -5117,6 +5421,8 @@ def company_bundle(
             for field in ("name", "tickers")
             if not profile_data.get(field)
         ]
+        if submissions_doc.get("rejected"):
+            missing_fields.append("quarantined_records")
         sections["profile"] = _doc_section(
             submissions_doc,
             profile_data,
@@ -5133,6 +5439,11 @@ def company_bundle(
                 if not missing_fields
                 else "profile_fields_missing:" + ",".join(missing_fields)
             ),
+            gap_reasons=[
+                r for r in (
+                    profile_data.get("share_class_reason"),
+                ) if r
+            ],
         )
     else:
         directory_names = sorted(
@@ -5183,6 +5494,18 @@ def company_bundle(
         ),
         content_sha256=index["provenance"]["content_sha256"],
         missing_reason=listings_missing,
+        gap_reasons=sorted({
+            reason
+            for c in candidates
+            for reason in (
+                [c.get("share_class_reason")]
+                + [
+                    f"valuation_field_missing:{field}"
+                    for field in c.get("valuation_missing_fields", [])
+                ]
+            )
+            if reason
+        }),
         source_last_available=index["provenance"]["retrieved_at"],
     )
 
@@ -5194,33 +5517,71 @@ def company_bundle(
             else None
         )
         summary = _facts_summary(facts_doc, sic=bundle_sic)
-        statements_complete = all(
-            s["complete"] for s in summary["statements"].values()
-        )
+        # Facts completeness = snapshot present + completeness
+        # stated (the statements-endpoint truthfulness reading).
+        # Statement slots the issuer does not report, or that are
+        # ambiguous, are named gaps (gap_reasons + statements
+        # slots/slots_complete) -- they do not make present,
+        # stated facts data incomplete. Real gaps still block:
+        # malformed/empty snapshot, no values, identity gaps
+        # (entity/CIK not stated or CIK mismatch), quarantined
+        # records.
+        real_missing = []
+        if not summary["snapshot_present"] or not summary[
+            "facts_map_present"
+        ]:
+            real_missing.append("facts_snapshot_malformed")
+        if not summary["taxonomies"]:
+            real_missing.append("no_fact_taxonomies_in_snapshot")
+        elif not summary["total_value_count"]:
+            real_missing.append("no_fact_values_in_snapshot")
+        if not summary["entity_name"]:
+            real_missing.append("facts_entity_name_not_stated")
+        facts_cik = _norm_cik(summary["cik"])
+        if facts_cik is None:
+            real_missing.append("facts_cik_not_stated")
+        elif facts_cik != cik_key:
+            real_missing.append("facts_cik_mismatch")
+        if facts_doc.get("rejected"):
+            real_missing.append("quarantined_records_excluded")
+        facts_complete = not real_missing
         sections["facts"] = _doc_section(
             facts_doc,
             summary,
             "facts",
             cik_key,
-            complete=bool(summary["taxonomies"]) and statements_complete,
+            complete=facts_complete,
             reason=(
                 None
-                if statements_complete
-                else "statement slots missing or ambiguous for "
-                "latest fiscal year; see statements slots "
-                "(not-applicable slots are explicit and do not "
-                "block statement completeness)"
+                if facts_complete and summary["slots_complete"]
+                else "facts snapshot present with completeness "
+                "stated; statement slot gaps are named in "
+                "gap_reasons and statements slots "
+                "(slots_complete is the stricter all-filled "
+                "reading; not-applicable slots are explicit)"
+                if facts_complete
+                else ";".join(real_missing)
             ),
-            missing=(
-                None
-                if summary["taxonomies"]
-                else "no_fact_taxonomies_in_snapshot"
+            missing=real_missing[0] if real_missing else None,
+            missing_reasons=real_missing,
+            gap_reasons=summary["statement_gaps"],
+            section_status=(
+                None if facts_complete else "incomplete"
             ),
         )
     else:
         sections["facts"] = _missing_section(
-            "facts_snapshot_not_ingested",
-            data={"taxonomies": {}, "statements": {}},
+            "facts_snapshot_unreadable"
+            if facts_unreadable
+            else "facts_snapshot_not_ingested",
+            data={
+                "snapshot_present": False,
+                "facts_map_present": False,
+                "taxonomies": {},
+                "statements": {},
+                "slots_complete": False,
+                "statement_gaps": [],
+            },
         )
 
     try:
@@ -5377,20 +5738,27 @@ def company_bundle(
             "submissions", (submissions_doc or {}).get("stored_at")
         ),
         missing_reason=sector_reason if industry else industry_reason,
+        gap_reasons=[
+            sector_reason,
+            "classification_version_not_stated_in_stored_snapshot",
+        ] + ([industry_reason] if industry_reason else []),
         source_last_available=(submissions_doc or {}).get("stored_at"),
     )
 
     sections["macro"] = _macro_references()
 
-    # Bundle completeness contract: the bundle is complete when
-    # every one of the eight sections is present with its
-    # completeness stated (complete true, or false with a reason).
-    # By-design incomplete sections (sector, macro Fed reference,
-    # unreported statement slots, a snapshot not yet ingested) keep
-    # complete=false truthfully in their section and in
-    # incomplete_sections; they are never forced complete to make
-    # the bundle pass. ``data_complete`` is the stricter reading:
-    # every section's data complete.
+    # Bundle completeness contract (stated definition): the
+    # bundle is complete when every one of the eight sections is
+    # present with its completeness stated -- section complete
+    # means data present with gaps explicitly reasoned
+    # (gap_reasons); section incomplete/unavailable means data
+    # absent, unreadable, quarantined or identity-incomplete and
+    # always carries missing_reason(s). By-design incomplete
+    # sections (sector not stored, macro Fed press reference, a
+    # snapshot not yet ingested) keep complete=false truthfully
+    # in their section and in incomplete_sections; they are never
+    # forced complete to make the bundle pass. ``data_complete``
+    # is the stricter reading: every section complete.
     expected_sections = [
         "profile", "listings", "facts", "filings", "prices",
         "corporate_actions", "sector_industry", "macro",
@@ -5398,13 +5766,27 @@ def company_bundle(
     sections_present = [
         name for name in expected_sections if name in sections
     ]
-    completeness_stated = all(
-        isinstance(sections[name]["completeness"].get("complete"), bool)
-        and (
-            sections[name]["completeness"]["complete"]
-            or sections[name]["completeness"].get("reason")
-            or sections[name].get("missing_reason")
+    def _section_stated(section):
+        complete = section["completeness"].get("complete")
+        if not isinstance(complete, bool):
+            return False
+        if section.get("complete") is not complete:
+            return False
+        status = section.get("section_status")
+        if complete:
+            return status == "complete" and not section.get(
+                "missing_reason"
+            )
+        return (
+            status in ("incomplete", "unavailable", "not_applicable")
+            and bool(section.get("missing_reason"))
+            and bool(section.get("missing_reasons"))
+            and section["missing_reason"]
+            in section["missing_reasons"]
         )
+
+    completeness_stated = all(
+        _section_stated(sections[name])
         for name in sections_present
     )
     bundle_complete = (
@@ -5451,6 +5833,14 @@ def company_bundle(
         "sections": sections,
         "sections_present": sections_present,
         "section_statuses": section_statuses,
+        "completeness_definition": (
+            "bundle complete = all eight sections present with "
+            "completeness stated; section complete = data present "
+            "with gaps explicitly reasoned in gap_reasons; "
+            "incomplete/unavailable sections carry "
+            "missing_reason(s); data_complete = every section "
+            "complete"
+        ),
         "completeness_stated": completeness_stated,
         "data_complete": not incomplete_sections,
         "incomplete_sections": incomplete_sections,

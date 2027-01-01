@@ -31,7 +31,7 @@ class VersionTruthTest(unittest.TestCase):
     def test_single_source_and_docs_agree(self):
         from us_equity_data_api import version
 
-        self.assertEqual(version.__version__, "1.2.0")
+        self.assertEqual(version.__version__, "1.3.0")
         self.assertEqual(version.VERSION, version.__version__)
         readme_version = re.search(r"^- Version: (\d+\.\d+\.\d+)", read("README.md"), re.M)
         self.assertIsNotNone(readme_version)
@@ -211,7 +211,7 @@ class AccuracyBlockedTest(unittest.TestCase):
 
     def test_readme_accuracy_scope_recorded(self):
         text = read("README.md")
-        self.assertIn("Accuracy status (1.2.0): **no live result published", text)
+        self.assertIn("Accuracy status (1.3.0): **no live result published", text)
         self.assertIn("out of scope for this academic release", text)
         self.assertIn("no sample size or error statistic is claimed", text)
 

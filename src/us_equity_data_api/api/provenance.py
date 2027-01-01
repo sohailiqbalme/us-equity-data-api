@@ -28,7 +28,9 @@ from us_equity_data_api.collectors.sec import (
     LEGACY_NORMALIZER,
     NORMALIZER,
     connect,
+    REJECT_REASON_RECORD_SCHEMA,
     merge_reject_reason_counts,
+    normalize_reject_fields,
     parse,
     parse_with_quarantine,
     reject_reason_fields,
@@ -401,7 +403,8 @@ def verified_read(kind, key):
             while len(_cache) > _CACHE_MAX:
                 _cache.popitem(last=False)
     reject_fields = reject_reason_fields(
-        [reason for _locator, reason in quarantine]
+        [{"code": reason, "example": f"row:{locator}"}
+         for locator, reason in quarantine]
     )
     quarantined = len(quarantine)
     return {
@@ -536,14 +539,22 @@ def receipt(digest):
                         "reason" if "reason" in rejects_columns
                         else "NULL"
                     )
-                    for provider, kind, partition, reason, count in db.execute(
+                    day_expr = (
+                        "min(day)" if "day" in rejects_columns
+                        else "NULL"
+                    )
+                    for (provider, kind, partition, reason,
+                         count, example) in db.execute(
                         f"SELECT provider,kind,partition,{reason_expr},"
-                        "count(*) FROM rejects GROUP BY "
+                        f"count(*),{day_expr} FROM rejects GROUP BY "
                         f"provider,kind,partition,{reason_expr}"
                     ):
                         reject_reasons_by_partition.setdefault(
                             (provider, kind, partition), []
-                        ).extend([reason] * count)
+                        ).append({
+                            "code": reason, "count": count,
+                            "example": example,
+                        })
             snapshot_meta = None
             snap_columns = table_columns(db, "snapshots")
             if archive_rows and snap_columns:
@@ -643,7 +654,7 @@ def receipt(digest):
         incomplete = []
         unknown = False
         total_rejected = 0
-        count_maps = []
+        count_maps = []  # whole fields; merge keeps examples
         for row in batches:
             rejected = max(row[8] or 0, row[10] or 0)
             total_rejected += rejected
@@ -653,7 +664,7 @@ def receipt(digest):
                 ),
                 rejected,
             )
-            count_maps.append(fields["reject_reason_counts"])
+            count_maps.append(fields)
             if row[9] is None:
                 unknown = True
                 continue
@@ -701,6 +712,9 @@ def receipt(digest):
                 "reject_reason_counts": result[
                     "reject_reason_counts"
                 ],
+                "reject_reason_records": result[
+                    "reject_reason_records"
+                ],
             },
         }
         if incomplete:
@@ -735,7 +749,8 @@ def receipt(digest):
                 quarantine = []
         if quarantine:
             fields = reject_reason_fields(
-                [reason for _locator, reason in quarantine]
+                [{"code": reason, "example": f"row:{locator}"}
+                 for locator, reason in quarantine]
             )
             result["complete"] = False
             result["rejected"] = len(quarantine)
@@ -987,7 +1002,8 @@ def check_partitions(db, partition_keys):
 
     Returns {(provider, kind, partition): {exists, verified,
     digest_match, complete, rejected, reject_reasons,
-    reject_reason_counts, completeness_layers, digest}}.
+    reject_reason_counts, reject_reason_records,
+    completeness_layers, digest}}.
     Two-layer completeness: layer 1 verification (exists /
     verified / digest_match), layer 2 partition certification
     (complete flag + rejected rows with reasons); ``complete``
@@ -1014,6 +1030,7 @@ def check_partitions(db, partition_keys):
             "rejected": 0,
             "reject_reasons": [],
             "reject_reason_counts": {},
+            "reject_reason_records": [],
             "digest": None,
         }
         recorded_reasons = []
@@ -1060,17 +1077,29 @@ def check_partitions(db, partition_keys):
                             "reason" if "reason" in rejects_columns
                             else "NULL"
                         )
-                        for reason, count in db.execute(
-                            f"SELECT {reason_expr},count(*) FROM rejects "
+                        day_expr = (
+                            "min(day)" if "day" in rejects_columns
+                            else "NULL"
+                        )
+                        recorded_total = 0
+                        for reason, count, example in db.execute(
+                            f"SELECT {reason_expr},count(*),{day_expr} "
+                            "FROM rejects "
                             "WHERE provider=? AND kind=? AND partition=? "
                             f"GROUP BY {reason_expr}",
                             key,
                         ):
-                            recorded_reasons.extend(
-                                [reason] * count
-                            )
+                            recorded_total += count
+                            recorded_reasons.append({
+                                "code": reason,
+                                "count": count,
+                                # day is a date (market) or a
+                                # row:<locator> (snapshot quarantine):
+                                # a safe locator, never payload.
+                                "example": example,
+                            })
                         entry["rejected"] = max(
-                            entry["rejected"], len(recorded_reasons)
+                            entry["rejected"], recorded_total
                         )
                     if entry["rejected"]:
                         entry["complete"] = False
@@ -1100,6 +1129,9 @@ def check_partitions(db, partition_keys):
                 "reject_reasons": entry["reject_reasons"],
                 "reject_reason_counts": entry[
                     "reject_reason_counts"
+                ],
+                "reject_reason_records": entry[
+                    "reject_reason_records"
                 ],
             },
         }
@@ -1163,6 +1195,7 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
         "rejected": 0,
         "reject_reasons": [],
         "reject_reason_counts": {},
+        "reject_reason_records": [],
         "missing_reason": "no_observations_for_provider_in_range",
         "provider": provider,
         "providers_included": list(names),
@@ -1252,12 +1285,7 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
                         "kind": key[1],
                         "partition": key[2],
                         "rejected": entry["rejected"],
-                        "reject_reasons": entry.get(
-                            "reject_reasons", []
-                        ),
-                        "reject_reason_counts": entry.get(
-                            "reject_reason_counts", {}
-                        ),
+                        **normalize_reject_fields(entry),
                         "completeness_layers": entry.get(
                             "completeness_layers"
                         ),
@@ -1322,10 +1350,7 @@ def all_observations(symbol, kind, start, end, provider=None, limit=None, offset
         item["rejected"] for item in meta["incomplete_partitions"]
     )
     meta.update(
-        merge_reject_reason_counts(
-            item["reject_reason_counts"]
-            for item in meta["incomplete_partitions"]
-        )
+        merge_reject_reason_counts(meta["incomplete_partitions"])
     )
     meta["missing_reason"] = (
         "no_observations_for_provider_in_range" if not total else None

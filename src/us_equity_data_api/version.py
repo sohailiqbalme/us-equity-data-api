@@ -6,7 +6,7 @@ asserts README/CHANGELOG/package agreement. Bump the version here
 first, then update README.md and CHANGELOG.md in the same change.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 VERSION = __version__
 
 __all__ = ["__version__", "VERSION"]

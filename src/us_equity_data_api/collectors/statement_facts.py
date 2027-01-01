@@ -33,6 +33,7 @@ before calling this module -- they are not guessed at here.
 """
 
 import math
+import re
 
 # Canonical field -> candidate concepts, most specific first. Order is
 # only a tie-breaker between candidates reporting the *same* value;
@@ -44,6 +45,7 @@ CANDIDATE_CONCEPTS = {
         "CostOfGoodsSold",
         "CostOfServices",
         "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization",
+        "CostOfGoodsSoldExcludingDepreciationDepletionAndAmortization",
     ),
 }
 REVENUE_CONCEPTS = (
@@ -53,6 +55,7 @@ REVENUE_CONCEPTS = (
     "SalesRevenueNet",
     "RegulatedAndUnregulatedOperatingRevenue",
     "RealEstateRevenueNet",
+    "PremiumsEarnedNet",
 )
 GROSS_PROFIT_CONCEPT = "GrossProfit"
 
@@ -391,11 +394,19 @@ def annual_cost_of_revenue_selections(facts_doc, *, cik, unit="USD"):
 #   services cost). A summed fill is labelled derived, with every
 #   component concept/value recorded. Components alone never fill.
 #
-# Fail-closed ambiguity: conflicting values among the filling aliases
-# for the same unit and period make the slot ``ambiguous`` -- no single
+# Fail-closed ambiguity: conflicting values among total aliases for
+# the same unit and period make the slot ``ambiguous`` -- no single
 # concept or value is chosen, every competing concept stays listed.
 # A total beside a narrower alternative is normal reporting, not a
 # conflict: the total fills, the alternative is ``also_reported``.
+# Among alternatives alone, registry order is a scope-breadth
+# priority: the broadest stated variant fills with its scope, the
+# rest stay ``also_reported``. Units are kind-checked per slot
+# (money / per-share / shares), USD is preferred over a foreign
+# currency, and currencies are never mixed or converted. Summed
+# components must share unit, period and accession (one filing).
+# Every fill carries ``provenance`` (concept/taxonomy/scope/period/
+# unit/accession/form/filed/frame/fy/fp of the selected row).
 #
 # Latest fiscal year gate: a slot counts as filled only when a filling
 # alias reports a value for the issuer's latest fiscal year (latest
@@ -470,11 +481,31 @@ STATEMENT_SLOTS = {
                     "contract_revenue_including_assessed_tax",
                 ),
                 _alias("Revenue", taxonomy="ifrs-full"),
+                _alt("PremiumsEarnedNet", "insurance_premiums_earned_net"),
+                _alt(
+                    "InterestAndDividendIncomeOperating",
+                    "interest_and_dividend_income",
+                ),
+                _alt("InsuranceRevenue", "insurance_revenue", "ifrs-full"),
+                _alt(
+                    "InterestRevenueCalculatedUsingEffective"
+                    "InterestMethod",
+                    "interest_revenue_effective_interest_method",
+                    "ifrs-full",
+                ),
             ],
-            "component_groups": [[
-                _comp("InterestIncomeExpenseNet", "net_interest_income"),
-                _comp("NoninterestIncome", "noninterest_income"),
-            ]],
+            "component_groups": [
+                [
+                    _comp("InterestIncomeExpenseNet", "net_interest_income"),
+                    _comp("NoninterestIncome", "noninterest_income"),
+                ],
+                [
+                    _comp("SalesRevenueGoodsNet", "goods_sales_revenue"),
+                    _comp(
+                        "SalesRevenueServicesNet", "services_sales_revenue"
+                    ),
+                ],
+            ],
         },
         "cost_of_revenue": {
             "aliases": [
@@ -486,6 +517,22 @@ STATEMENT_SLOTS = {
                     "excluding_depreciation_depletion_amortization",
                 ),
                 _alias("CostOfSales", taxonomy="ifrs-full"),
+                _alt("CostOfGoodsSold", "goods_cost_only"),
+                _alt("CostOfServices", "services_cost_only"),
+                _alt(
+                    "CostOfGoodsSoldExcludingDepreciation"
+                    "DepletionAndAmortization",
+                    "goods_cost_excluding_depreciation_depletion_"
+                    "amortization",
+                ),
+                _alt(
+                    "BenefitsLossesAndExpenses",
+                    "insurance_benefits_losses_and_expenses",
+                ),
+                _alt(
+                    "PolicyholderBenefitsAndClaimsIncurredNet",
+                    "policyholder_benefits_and_claims_incurred_net",
+                ),
             ],
             "component_groups": [[
                 _comp("CostOfGoodsSold", "goods_cost"),
@@ -512,6 +559,15 @@ STATEMENT_SLOTS = {
                 _alias("NetIncomeLoss"),
                 _alt("ProfitLoss", "including_noncontrolling_interest"),
                 _alias("ProfitLoss", taxonomy="ifrs-full"),
+                _alt(
+                    "NetIncomeLossAvailableToCommonStockholdersBasic",
+                    "available_to_common_stockholders",
+                ),
+                _alt(
+                    "ProfitLossAttributableToOwnersOfParent",
+                    "attributable_to_owners_of_parent",
+                    "ifrs-full",
+                ),
             ],
         },
         "eps_diluted": {
@@ -519,6 +575,10 @@ STATEMENT_SLOTS = {
                 _alias("EarningsPerShareDiluted"),
                 _alt("EarningsPerShareBasicAndDiluted", "basic_and_diluted"),
                 _alias("DilutedEarningsLossPerShare", taxonomy="ifrs-full"),
+                _alt(
+                    "IncomeLossFromContinuingOperationsPerDilutedShare",
+                    "continuing_operations_per_diluted_share",
+                ),
             ],
         },
         "income_tax": {
@@ -541,6 +601,11 @@ STATEMENT_SLOTS = {
                 _alias("InterestAndDebtExpense"),
                 _alt("InterestExpenseDebt", "debt_interest"),
                 _alt("FinanceCosts", "finance_costs", "ifrs-full"),
+                _alt(
+                    "InterestExpenseCapitalLeaseObligations",
+                    "capital_lease_interest",
+                ),
+                _alt("InterestExpenseDeposits", "deposit_interest"),
             ],
         },
         "research_and_development": {
@@ -556,13 +621,25 @@ STATEMENT_SLOTS = {
         },
     },
     "balance": {
-        "assets": {"aliases": [
-            _alias("Assets"), _alias("Assets", taxonomy="ifrs-full"),
-        ]},
-        "liabilities": {"aliases": [
-            _alias("Liabilities"),
-            _alias("Liabilities", taxonomy="ifrs-full"),
-        ]},
+        "assets": {
+            "aliases": [
+                _alias("Assets"), _alias("Assets", taxonomy="ifrs-full"),
+            ],
+            "component_groups": [[
+                _comp("AssetsCurrent", "current_assets"),
+                _comp("AssetsNoncurrent", "noncurrent_assets"),
+            ]],
+        },
+        "liabilities": {
+            "aliases": [
+                _alias("Liabilities"),
+                _alias("Liabilities", taxonomy="ifrs-full"),
+            ],
+            "component_groups": [[
+                _comp("LiabilitiesCurrent", "current_liabilities"),
+                _comp("LiabilitiesNoncurrent", "noncurrent_liabilities"),
+            ]],
+        },
         "current_assets": {"aliases": [
             _alias("AssetsCurrent"),
             _alias("CurrentAssets", taxonomy="ifrs-full"),
@@ -581,6 +658,11 @@ STATEMENT_SLOTS = {
             _alt("PartnersCapital", "partners_capital"),
             _alt("MembersEquity", "members_equity"),
             _alias("Equity", taxonomy="ifrs-full"),
+            _alt(
+                "EquityAttributableToOwnersOfParent",
+                "attributable_to_owners_of_parent",
+                "ifrs-full",
+            ),
         ]},
         "cash_and_equivalents": {"aliases": [
             _alias("CashAndCashEquivalentsAtCarryingValue"),
@@ -592,7 +674,8 @@ STATEMENT_SLOTS = {
             _alt("Cash", "cash_only"),
             _alias("CashAndCashEquivalents", taxonomy="ifrs-full"),
         ]},
-        "long_term_debt": {"aliases": [
+        "long_term_debt": {
+            "aliases": [
             _alias("LongTermDebt"),
             _alt("LongTermDebtNoncurrent", "noncurrent_portion"),
             _alt(
@@ -608,16 +691,29 @@ STATEMENT_SLOTS = {
                 "DebtLongtermAndShorttermCombinedAmount",
                 "longterm_and_shortterm_combined",
             ),
-        ]},
+            _alt("DebtNoncurrent", "noncurrent_debt"),
+            _alt("LongTermNotesPayable", "long_term_notes_payable"),
+            ],
+            "component_groups": [[
+                _comp("LongTermDebtCurrent", "current_portion"),
+                _comp("LongTermDebtNoncurrent", "noncurrent_portion"),
+            ]],
+        },
         "inventory": {"aliases": [
             _alias("InventoryNet"),
             _alias("Inventories", taxonomy="ifrs-full"),
+            _alt(
+                "InventoryFinishedGoodsNetOfReserves",
+                "finished_goods_only",
+            ),
         ]},
         "accounts_receivable_current": {"aliases": [
             _alias("AccountsReceivableNetCurrent"),
             _alias("ReceivablesNetCurrent"),
             _alias("AccountsNotesAndLoansReceivableNetCurrent"),
             _alias("TradeAndOtherCurrentReceivables", taxonomy="ifrs-full"),
+            _alt("AccountsReceivableNet", "receivables_including_noncurrent"),
+            _alt("ReceivablesNet", "receivables_including_noncurrent"),
         ]},
         "retained_earnings": {"aliases": [
             _alias("RetainedEarningsAccumulatedDeficit"),
@@ -684,6 +780,9 @@ STATEMENT_SLOTS = {
         "capital_expenditures": {"aliases": [
             _alias("PaymentsToAcquirePropertyPlantAndEquipment"),
             _alt("PaymentsToAcquireProductiveAssets", "productive_assets"),
+            _alt(
+                "PaymentsForCapitalImprovements", "capital_improvements"
+            ),
             _alias(
                 "PurchaseOfPropertyPlantAndEquipmentClassifiedAs"
                 "InvestingActivities",
@@ -695,6 +794,19 @@ STATEMENT_SLOTS = {
                 _alias("DepreciationDepletionAndAmortization"),
                 _alias("DepreciationAmortizationAndAccretionNet"),
                 _alias("DepreciationAndAmortization"),
+                _alias(
+                    "DepreciationAndAmortisationExpense",
+                    taxonomy="ifrs-full",
+                ),
+                _alt("Depreciation", "depreciation_only"),
+                _alt(
+                    "AmortizationOfIntangibleAssets", "amortization_only"
+                ),
+                _alt(
+                    "DepreciationExpense",
+                    "depreciation_only",
+                    "ifrs-full",
+                ),
             ],
             "component_groups": [[
                 _comp("Depreciation", "depreciation_only"),
@@ -710,6 +822,11 @@ STATEMENT_SLOTS = {
                 _alias(
                     "DividendsPaidClassifiedAsFinancingActivities",
                     taxonomy="ifrs-full",
+                ),
+                _alt(
+                    "DividendsPaidClassifiedAsOperatingActivities",
+                    "classified_as_operating_activities",
+                    "ifrs-full",
                 ),
             ],
             "component_groups": [[
@@ -728,6 +845,11 @@ STATEMENT_SLOTS = {
             _alias(
                 "PaymentsToAcquireOrRedeemEntitysShares",
                 taxonomy="ifrs-full",
+            ),
+            _alt(
+                "PaymentsForRepurchaseOfPreferredStockAnd"
+                "PreferenceStock",
+                "preferred_stock_portion",
             ),
         ]},
     },
@@ -781,16 +903,107 @@ def _duration_days(row):
         return None
 
 
+# Expected unit kind per slot: monetary slots accept a bare ISO
+# currency unit only (USD preferred, a foreign currency fills labelled
+# with its own unit and is never converted or mixed with USD);
+# per-share and share-count slots accept only their own kind. A value
+# in shares/pure/USD-per-share never fills a monetary slot.
+SLOT_UNIT_KINDS = {
+    "eps_diluted": "per_share",
+    "shares_outstanding": "shares",
+}
+
+
+def _unit_kind(unit):
+    if not isinstance(unit, str):
+        return None
+    if unit == "shares":
+        return "shares"
+    if unit.endswith("/shares") and len(unit) == 10:
+        return "per_share"
+    if len(unit) == 3 and unit.isalpha() and unit.isupper():
+        return "money"
+    return "other"
+
+
+def _unit_rank(unit, kind):
+    """Preference among compatible units; None when incompatible."""
+    if _unit_kind(unit) != kind:
+        return None
+    if kind == "money":
+        return 0 if unit == "USD" else 1
+    if kind == "per_share":
+        return 0 if unit == "USD/shares" else 1
+    return 0
+
+
+def _row_provenance(alias, unit, row):
+    return {
+        "taxonomy": alias["taxonomy"],
+        "concept": alias["concept"],
+        "scope": alias["scope"],
+        "tier": alias["tier"],
+        "value": row.get("val"),
+        "unit": unit,
+        "period_start": row.get("start"),
+        "period_end": row.get("end"),
+        "accession": row.get("accn"),
+        "form": row.get("form"),
+        "filed": row.get("filed"),
+        "frame": row.get("frame"),
+        "fy": row.get("fy"),
+        "fp": row.get("fp"),
+    }
+
+
+def _dedupe_rows(rows):
+    """Collapse restatements of one concept/unit/period.
+
+    The same period is reported in its original filing, again as a
+    comparative column in later annual filings, and sometimes in an
+    amendment. Those are one observation, not competing values: an
+    annual-form row beats a quarterly-form duplicate, then the latest
+    filed row (restated/amended value) wins. A tie on filed date with
+    distinct values is kept whole so resolution fails closed.
+    """
+    groups = {}
+    for unit, row in rows:
+        key = (unit, row.get("start"), row.get("end"))
+        groups.setdefault(key, []).append((unit, row))
+    out = []
+    for group in groups.values():
+        annual = [item for item in group if _is_annual_form(item[1].get("form"))]
+        pool = annual or group
+        latest = max((row.get("filed") or "") for _u, row in pool)
+        newest = [item for item in pool if (item[1].get("filed") or "") == latest]
+        if len({row["val"] for _u, row in newest}) == 1:
+            out.append(newest[0])
+        else:
+            out.extend(newest)
+    return out
+
+
+
 def _latest_fiscal_year(facts_map, statement):
     """Latest fiscal-year period evidenced by this statement's aliases.
 
-    Income/cash: latest end of an annual-duration (300-400 day) period
-    reported on an annual form. Balance: latest instant date reported
-    on an annual form. Returns {period_end, start} or None when the
-    stored document evidences no annual period (gate then unknown,
-    never invented).
+    Income/cash: latest end of an annual-duration (300-400 day, which
+    covers 52/53-week years) period reported on an annual form.
+    Balance: latest instant date reported on an annual form. The
+    period end decides, never fy/fp alone: comparative prior-year
+    columns in the latest filing carry the filing's fy/fp, so matching
+    on fy would mistake a comparative for the latest year. Rows whose
+    fp is stated and is not FY, and duration rows framed as a quarter
+    (frame ending Q1-Q4), never establish the fiscal year. When no
+    annual duration exists but an annual form reports a 150-299 day
+    period (fiscal-year-change transition period), that period is the
+    latest fiscal year and is labelled as a transition basis.
+    Returns {period_end, start, basis, ...} or None when the stored
+    document evidences no annual period (gate then unknown, never
+    invented).
     """
     ends = []
+    transition_ends = []
     for spec in STATEMENT_SLOTS[statement].values():
         if spec.get("latest_fy_gate") is False:
             continue
@@ -803,6 +1016,8 @@ def _latest_fiscal_year(facts_map, statement):
             for _unit, row in _concept_rows(concepts.get(alias["concept"])):
                 if not _is_annual_form(row.get("form")):
                     continue
+                if row.get("fp") is not None and row.get("fp") != "FY":
+                    continue
                 end = row.get("end")
                 if not isinstance(end, str):
                     continue
@@ -810,23 +1025,56 @@ def _latest_fiscal_year(facts_map, statement):
                     if row.get("start") is None:
                         ends.append((end, None))
                 else:
+                    frame = row.get("frame")
+                    if isinstance(frame, str) and re.search(
+                        r"Q[1-4]$", frame
+                    ):
+                        continue
                     days = _duration_days(row)
                     if days is not None and 300 <= days <= 400:
                         ends.append((end, row.get("start")))
+                    elif days is not None and 150 <= days < 300:
+                        transition_ends.append((end, row.get("start")))
+    # A transition stub ending after the last full annual period is
+    # the latest fiscal year (fiscal-year change); a stub ending
+    # before it is history. Same end: the full year wins.
+    transition = False
+    if transition_ends and statement != "balance" and (
+        not ends
+        or max(end for end, _ in transition_ends)
+        > max(end for end, _ in ends)
+    ):
+        ends = transition_ends
+        transition = True
     if not ends:
         return None
     period_end = max(end for end, _ in ends)
     starts = [start for end, start in ends if end == period_end and start]
-    return {
+    # Canonical start is the most commonly reported one for this end
+    # (52/53-week and one-day tagging differences must not move it);
+    # ties take the latest start deterministically.
+    start = None
+    if starts:
+        counts = {}
+        for item in starts:
+            counts[item] = counts.get(item, 0) + 1
+        start = max(sorted(counts), key=lambda item: counts[item])
+    result = {
         "period_end": period_end,
-        "start": max(starts) if starts else None,
+        "start": start,
         "basis": (
             "latest annual-form balance-sheet date in stored facts"
             if statement == "balance"
+            else "latest annual-form transition period in stored facts"
+            if transition
             else "latest annual-duration period on an annual form "
             "in stored facts"
         ),
     }
+    if statement != "balance":
+        result["duration_days_min"] = 150 if transition else 300
+        result["duration_days_max"] = 299 if transition else 400
+    return result
 
 
 def _row_in_latest_fy(row, statement, latest_fy):
@@ -837,7 +1085,12 @@ def _row_in_latest_fy(row, statement, latest_fy):
     if statement == "balance":
         return row.get("start") is None
     days = _duration_days(row)
-    return days is not None and 300 <= days <= 400
+    return (
+        days is not None
+        and latest_fy.get("duration_days_min", 300)
+        <= days
+        <= latest_fy.get("duration_days_max", 400)
+    )
 
 
 def _sic_number(sic):
@@ -867,6 +1120,8 @@ def statement_slots(facts_doc, statement, sic=None):
         aliases = spec["aliases"]
         groups = spec.get("component_groups", [])
         gate = spec.get("latest_fy_gate", True) and latest_fy is not None
+        unit_kind = SLOT_UNIT_KINDS.get(slot, "money")
+        unit_mismatched = []
 
         def candidates_for(alias_list):
             """Alias entries incl. exact-name extension-taxonomy matches."""
@@ -898,11 +1153,23 @@ def statement_slots(facts_doc, statement, sic=None):
             if concept_doc is None:
                 return [], [], False
             rows = _concept_rows(concept_doc)
-            fy_rows = [
+            period_rows = [
                 (unit, row) for unit, row in rows
                 if not gate or _row_in_latest_fy(row, statement, latest_fy)
             ]
-            return rows, fy_rows, True
+            fy_rows = [
+                (unit, row) for unit, row in period_rows
+                if _unit_rank(unit, unit_kind) is not None
+            ]
+            if period_rows and not fy_rows:
+                entry = dict(alias)
+                entry["units_reported"] = sorted(
+                    {unit for unit, _row in period_rows}
+                )
+                entry["expected_unit_kind"] = unit_kind
+                if entry not in unit_mismatched:
+                    unit_mismatched.append(entry)
+            return rows, _dedupe_rows(fy_rows), True
 
         # Evidence per tier, latest-FY rows deciding the gate.
         tier_evidence = {"total": [], "alternative": []}
@@ -927,14 +1194,48 @@ def statement_slots(facts_doc, statement, sic=None):
         ambiguity_reason = None
         value = None
         value_unit = None
+        provenance = None
 
         def resolve(entries, kind):
-            """Unambiguous value from filling entries, or ambiguity."""
+            """Unambiguous value from filling entries, or ambiguity.
+
+            Only rows in the most preferred compatible unit compete
+            (USD before a foreign currency; units are never mixed or
+            converted, other-unit rows stay also_reported). Among
+            total aliases, distinct values for the same unit+period
+            are ambiguous. Among alternatives the registry order is a
+            scope-breadth priority: the broadest stated variant fills
+            and narrower variants stay also_reported with their scope,
+            instead of every co-reported variant forcing ambiguity.
+            """
             nonlocal ambiguous, ambiguity_reason, value, value_unit
-            # Conflict = distinct values for same unit+period among
-            # the filling aliases. Identical values corroborate.
+            nonlocal provenance
+            ranks = [
+                _unit_rank(unit, unit_kind)
+                for _alias, fy_rows in entries
+                for unit, _row in fy_rows
+            ]
+            best_rank = min(ranks)
+            preferred = [
+                (
+                    alias,
+                    [
+                        (unit, row) for unit, row in fy_rows
+                        if _unit_rank(unit, unit_kind) == best_rank
+                    ],
+                )
+                for alias, fy_rows in entries
+            ]
+            preferred = [entry for entry in preferred if entry[1]]
+            demoted = [
+                dict(alias) for alias, _rows in entries
+                if alias not in [a for a, _r in preferred]
+            ]
+            if kind == "alternative" and len(preferred) > 1:
+                demoted = [dict(a) for a, _r in preferred[1:]] + demoted
+                preferred = preferred[:1]
             by_period = {}
-            for alias, fy_rows in entries:
+            for alias, fy_rows in preferred:
                 for unit, row in fy_rows:
                     key = (unit, row.get("start"), row.get("end"))
                     by_period.setdefault(key, set()).add(row["val"])
@@ -944,25 +1245,34 @@ def statement_slots(facts_doc, statement, sic=None):
                     "conflicting alias values for the same unit and "
                     "period; no single concept or value was chosen"
                 )
-                return [dict(a) for a, _ in entries], kind
-            # Single value: prefer the latest-FY period, then a
-            # deterministic unit order; several periods (comparatives
-            # are excluded by the gate for balance/income/cash, but a
-            # no-gate slot may carry many) take the latest end.
+                return (
+                    [dict(a) for a, _ in preferred], kind, demoted
+                )
+            # Latest period end wins (a no-gate slot may carry many);
+            # ties take the latest filed row, then registry order.
             best = None
-            for alias, fy_rows in entries:
+            for index, (alias, fy_rows) in enumerate(preferred):
                 for unit, row in fy_rows:
-                    rank = (row.get("end") or "", row.get("filed") or "")
+                    rank = (
+                        row.get("end") or "",
+                        row.get("filed") or "",
+                        -index,
+                    )
                     if best is None or rank > best[0]:
-                        best = (rank, unit, row["val"])
+                        best = (rank, alias, unit, row)
             if best is not None:
-                value_unit, value = best[1], best[2]
-            return [dict(a) for a, _ in entries], kind
+                _rank, alias, value_unit, row = best
+                value = row["val"]
+                provenance = _row_provenance(alias, value_unit, row)
+            return [dict(a) for a, _ in preferred], kind, demoted
 
         if tier_evidence["total"]:
-            filled_by, fill_kind = resolve(tier_evidence["total"], "total")
+            filled_by, fill_kind, demoted = resolve(
+                tier_evidence["total"], "total"
+            )
             also_reported = (
-                [dict(a) for a, _ in tier_evidence["alternative"]]
+                demoted
+                + [dict(a) for a, _ in tier_evidence["alternative"]]
                 + also_reported
             )
         else:
@@ -986,35 +1296,52 @@ def statement_slots(facts_doc, statement, sic=None):
                     complete = False
                 if not complete:
                     continue
-                # Find a unit+period every component reports once.
+                # Find a unit+period+accession every component
+                # reports: components are summed only when they are
+                # disjoint stated lines of the same filing, never
+                # stitched across filings, periods or units. USD is
+                # preferred over a foreign currency, as in resolve.
                 periods = None
                 for alias, fy_rows in by_name.values():
                     keys = {
-                        (unit, row.get("start"), row.get("end"))
+                        (
+                            unit, row.get("start"), row.get("end"),
+                            row.get("accn"),
+                        )
                         for unit, row in fy_rows
+                        if isinstance(row.get("accn"), str)
                     }
                     periods = keys if periods is None else periods & keys
                 if not periods:
                     continue
                 period = sorted(
-                    periods, key=lambda k: (k[2] or "", k[0])
+                    periods,
+                    key=lambda k: (
+                        k[2] or "",
+                        -(_unit_rank(k[0], unit_kind) or 0),
+                        k[0],
+                    ),
                 )[-1]
                 components = []
                 total_value = 0
                 conflict = False
                 for alias, fy_rows in by_name.values():
-                    values = {
-                        row["val"] for unit, row in fy_rows
-                        if (unit, row.get("start"), row.get("end")) == period
-                    }
+                    matching = [
+                        row for unit, row in fy_rows
+                        if (
+                            unit, row.get("start"), row.get("end"),
+                            row.get("accn"),
+                        ) == period
+                    ]
+                    values = {row["val"] for row in matching}
                     if len(values) != 1:
                         conflict = True
                         break
                     component_value = next(iter(values))
                     total_value += component_value
-                    components.append({
-                        **dict(alias), "value": component_value,
-                    })
+                    components.append(
+                        _row_provenance(alias, period[0], matching[0])
+                    )
                 if conflict:
                     ambiguous = True
                     ambiguity_reason = (
@@ -1030,8 +1357,25 @@ def statement_slots(facts_doc, statement, sic=None):
                     "unit": period[0],
                     "start": period[1],
                     "end": period[2],
+                    "accession": period[3],
                     "value": total_value,
                     "components": components,
+                }
+                provenance = {
+                    "taxonomy": None,
+                    "concept": None,
+                    "scope": "summed_components_no_total_reported",
+                    "tier": "component",
+                    "value": total_value,
+                    "unit": period[0],
+                    "period_start": period[1],
+                    "period_end": period[2],
+                    "accession": period[3],
+                    "form": components[0]["form"] if components else None,
+                    "filed": components[0]["filed"] if components else None,
+                    "frame": None,
+                    "fy": None,
+                    "fp": None,
                 }
                 value, value_unit = total_value, period[0]
                 filled_by = [dict(a) for a, _ in by_name.values()]
@@ -1039,9 +1383,10 @@ def statement_slots(facts_doc, statement, sic=None):
                 summed = True
                 break
             if not summed and tier_evidence["alternative"]:
-                filled_by, fill_kind = resolve(
+                filled_by, fill_kind, demoted = resolve(
                     tier_evidence["alternative"], "alternative"
                 )
+                also_reported = demoted + also_reported
 
         # Cost slot follows the reconciliation selection for the
         # latest annual period: AMBIGUOUS/NOT_REPORTED never fills.
@@ -1069,6 +1414,8 @@ def statement_slots(facts_doc, statement, sic=None):
                     fill_kind = None
                     value = None
                     value_unit = None
+                    provenance = None
+                    derived = None
                 else:
                     # Reconciliation is the resolution evidence for
                     # competing cost concepts: a SELECTED selection
@@ -1089,6 +1436,22 @@ def statement_slots(facts_doc, statement, sic=None):
                     fill_kind = "reconciled_selection"
                     value = chosen["value"]
                     value_unit = latest_selection["unit"]
+                    provenance = {
+                        "taxonomy": "us-gaap",
+                        "concept": chosen["concept"],
+                        "scope": "reconciled_selection",
+                        "tier": "total",
+                        "value": chosen["value"],
+                        "unit": value_unit,
+                        "period_start": latest_selection["period"]["start"],
+                        "period_end": latest_selection["period"]["end"],
+                        "accession": chosen["accession"],
+                        "form": chosen["form"],
+                        "filed": chosen["filed"],
+                        "frame": None,
+                        "fy": None,
+                        "fp": None,
+                    }
                     ambiguous = False
                     ambiguity_reason = None
 
@@ -1144,6 +1507,8 @@ def statement_slots(facts_doc, statement, sic=None):
             ],
             "primary_concept": aliases[0]["concept"],
             "present_without_values": present_without_values,
+            "provenance": provenance if not ambiguous else None,
+            "unit_mismatched": unit_mismatched,
             "missing_reason": missing_reason,
             "completeness_exempt": bool(spec.get("completeness_exempt")),
         }
@@ -1210,7 +1575,10 @@ def shares_outstanding(facts_doc):
         concept_doc = (
             concepts.get(concept) if isinstance(concepts, dict) else None
         )
-        rows = _concept_rows(concept_doc)
+        rows = [
+            (unit, row) for unit, row in _concept_rows(concept_doc)
+            if unit == "shares"
+        ]
         if not rows:
             continue
         unit, row = max(

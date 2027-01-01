@@ -2,6 +2,42 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 1.3.0 — 2027-01-01
+
+GOJO fix loop round 3, against frozen denominators (overall
+87.54% effective, 95% not met; statements 634/740, peers 21/90,
+bundle 194/243, contract 7/9). Academic gate unchanged.
+
+- Statements: 35 generic aliases added across banks/insurers/
+  retail/energy/tech (us-gaap/ifrs-full/dei, no issuer overrides);
+  latest-FY selection by period end (comparative prior-year and
+  Q4/YTD rows never fill annual slots, 52/53-week and transition
+  stubs handled), unit-kind discipline (foreign currency labelled,
+  never converted/mixed), summed aliases only same
+  filing/period/unit with components, alternative scope priority
+  with `also_reported`, ambiguous totals fail closed, provenance
+  on every fill.
+- Peers: new directory-driven bulk submissions collector
+  `collect --source peers` (`--dry-run` plan, `--limit`/
+  `--max-companies`, `--offset`, `--refresh`, `--delay-seconds`
+  floor 0.1s on top of existing download pacing, resumable by
+  skipping stored submissions, failure isolation with
+  `{code,count,example}` records, candidate-universe definition
+  and before/after counts printed). Bundle peers use the widened
+  stored universe as before.
+- Bundle: facts section complete = snapshot present with
+  completeness stated; slot gaps in `gap_reasons` /
+  `data.statement_gaps`, `slots_complete` stricter reading kept;
+  every section `section_status` consistent with completeness,
+  incomplete/unavailable always reasoned, unreadable facts degrade
+  to unavailable instead of failing the bundle.
+- Contract: standardized reject-reason records
+  (`reject_reason_records: [{code,count,example?,field?}]`
+  alongside legacy codes/counts, schema on `/v1/status`, unsafe
+  examples dropped) across API surfaces; notices/source-unavailable
+  failures recorded and surfaced in `/v1/status` and
+  `/v1/data/...` responses, not only collector exit.
+
 ## 1.2.0 — 2027-01-01
 
 GOJO fix loop round 2, against the readable manifest categories

@@ -12,12 +12,30 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from us_equity_data_api.collectors.sec import SourceUnavailableError, download, fetch, fetch_submissions, load_env, save
+from us_equity_data_api.collectors.sec import SourceUnavailableError, download, fetch, fetch_submissions, load_env, record_source_unavailable, save
 from us_equity_data_api.refresh import writer_lock
 from us_equity_data_api.collectors.sources import FEEDS, parse_extra
 
 MAX_FILE = 64 * 1024 * 1024
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.$-]{0,23}$")
+
+
+def _record_source_unavailable(kind, key, exc):
+    """Persist a source-unavailable failure for the API read path.
+
+    fetch() already records it in jobs; recording again here is
+    idempotent and covers a fetch layer that raised before it
+    could persist, so /v1/status and /v1/data/<dataset>/<key>
+    state the reason instead of a bare failure/404. Best effort:
+    a persistence error must not mask the stated reason/exit.
+    Only the sanitized reason code is stored (see sec.py).
+    """
+    try:
+        record_source_unavailable(
+            kind, key, getattr(exc, "reason", None)
+        )
+    except Exception:  # noqa: BLE001 - exit reason still stated
+        pass
 
 
 def _save(kind, key, url, raw, **provenance):
@@ -179,6 +197,8 @@ def main():
                     SyntaxError,
                     SourceUnavailableError,
                 ) as e:
+                    if isinstance(e, SourceUnavailableError):
+                        _record_source_unavailable(dataset, key, e)
                     # Stated reason (e.g. source_unavailable_http_403
                     # for notices), never a silent empty success.
                     failed.append(
@@ -192,8 +212,11 @@ def main():
             try:
                 fetch(k, a.key, FEEDS[k, a.key])
             except SourceUnavailableError as e:
+                _record_source_unavailable(k, a.key, e)
                 # e.g. notices HTTP 403: stated reason, non-zero
                 # exit, prior snapshot (if any) left untouched.
+                # The reason is persisted in jobs so the API
+                # surfaces it (status + dataset), not only here.
                 raise SystemExit(
                     f"{k} {a.key}: {e.reason} ({e})"
                 ) from None

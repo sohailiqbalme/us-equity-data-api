@@ -1,7 +1,7 @@
-# Field inventory — US Equity Data API 1.2.0
+# Field inventory — US Equity Data API 1.3.0
 
 Per-dataset / per-endpoint inventory of every field this package serves,
-derived from the code at version 1.2.0 (`src/us_equity_data_api/version.py`),
+derived from the code at version 1.3.0 (`src/us_equity_data_api/version.py`),
 including the additive same-SIC peers-inputs expansion (§8), which is
 not yet in a numbered release
 and the pinned `openapi.json` (32 paths, 32 `GET` operations, no response
@@ -1450,3 +1450,61 @@ Rules per category:
   is an input field, N/A in round 1. It is not a statements-surface
   field (§15); its absence in round 1 is the stated N/A, not a gap
   to fill by derivation.
+
+## 19. Round-3 additions (1.3.0)
+
+- **Statements (§4.3):** alias registry widened generically
+  (banks/insurers/retail/energy/tech; us-gaap/ifrs-full/dei).
+  Latest FY is decided by period end, not filing fy/fp:
+  comparative prior-year columns and Q4/YTD duration rows never
+  fill annual slots; 52/53-week years and fiscal-year-change
+  transition stubs are labelled in the basis. Unit kind is
+  checked per slot (money/per-share/shares); foreign currency
+  fills labelled with its own unit, never converted or mixed.
+  Summed aliases require same filing (accession), period and
+  unit, with components recorded. Alternative aliases resolve by
+  scope-breadth priority with narrower variants in
+  `also_reported`; conflicting totals stay ambiguous
+  (fail-closed). Every fill carries `provenance`.
+- **Peers candidate universe (§8):** widen it with
+  `python -m us_equity_data_api collect --source peers`
+  (`--dry-run`, `--limit`/`--max-companies`, `--offset`,
+  `--refresh`, `--delay-seconds` floor 0.1s). Candidate universe
+  definition: directory CIKs with a stored submissions snapshot
+  carrying an SIC code. Stored submissions are skipped by
+  default (rerun = resume); failures are isolated and reported
+  as `{code, count, example}` records; before/after candidate
+  counts are printed. Companies whose submissions carry no SIC
+  remain unclassifiable and are counted, not guessed.
+- **Bundle facts (§8):** facts `complete=true` /
+  `section_status="complete"` means snapshot present with
+  completeness stated. Unreported/ambiguous slots appear in
+  `gap_reasons` (`statement_slot_not_reported:<stmt>:<slot>`,
+  `statement_slot_ambiguous:...`), `data.statement_gaps`, and
+  `data.slots_complete=false`; per-statement `complete` is
+  preserved. Malformed/empty/identity-mismatched snapshots stay
+  incomplete with reasons; unreadable facts degrade to
+  `unavailable`/`facts_snapshot_unreadable`. Every section's
+  `section_status` matches its completeness; incomplete or
+  unavailable sections always carry `missing_reason` +
+  `missing_reasons`. Bundle `complete` is the present+stated
+  definition (`completeness_definition` in the response);
+  `data_complete` is the stricter all-sections reading.
+- **Reject-reason records (contract):** surfaces carry
+  `reject_reasons` (sorted codes), `reject_reason_counts`
+  (`{code: count}`) and `reject_reason_records`
+  (`[{code, count, example?, field?}]`, sorted by code, counts
+  identical to the map; example/field are capped safe locators
+  only — unsafe free text/URLs/secret markers are dropped).
+  Schema: `sec.REJECT_REASON_RECORD_SCHEMA`, surfaced on
+  `GET /v1/status` as `reject_reason_record_schema`.
+- **Source unavailable (contract):** failed collector attempts
+  (e.g. notices HTTP 403) are recorded sanitized and surfaced:
+  `source_unavailable {dataset, identity, code, reason,
+  http_status, recorded_at, last_success}` on `/v1/status`
+  entries plus a top-level list; on `/v1/data/{dataset}/{key}`
+  a 404 keeps `code="NOT_INGESTED"` and adds
+  `error_code="SOURCE_UNAVAILABLE"` when nothing is stored, a
+  stale snapshot is served flagged incomplete with the reason,
+  and a fresh snapshot shows the record without being forced
+  incomplete.

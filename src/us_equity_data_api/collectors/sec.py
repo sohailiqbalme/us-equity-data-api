@@ -94,46 +94,317 @@ def source_unavailable_from_curl(stderr, host, returncode):
     )
 
 
-def reject_reason_fields(reasons, rejected=None):
-    """Agreed reject fields: reasons list + per-reason counts.
+_SOURCE_UNAVAILABLE_RE = re.compile(
+    r"^source_unavailable(?:_http_(\d{3})|_[a-z0-9]+(?:_[a-z0-9]+)*)?$"
+)
 
-    ``reasons`` is an iterable of per-record reason strings (or a
-    {reason: count} mapping). ``rejected`` is the surface's total
-    rejected count when it may exceed the recorded reasons (a
-    legacy verified_batches count with no rejects-table rows):
-    the unrecorded remainder is counted honestly as
-    ``reason_not_recorded`` so ``sum(counts.values())`` always
-    equals ``max(rejected, recorded)`` and the reasons list is
-    exactly the counts' keys.
+
+def source_unavailable_record(dataset, identity, status,
+                              recorded_at=None, last_success=None):
+    """Structured source-unavailable record, or None.
+
+    Shape: {dataset, identity, code, reason, http_status,
+    recorded_at, last_success}. ``code`` and ``reason`` are the
+    same machine-readable reason (e.g.
+    ``source_unavailable_http_403``); only that sanitized code is
+    ever surfaced -- never a URL, upstream body, or credential.
+    A status that is not a well-formed source_unavailable code
+    returns None rather than echoing arbitrary stored text.
     """
-    counts = {}
-    if isinstance(reasons, dict):
-        items = reasons.items()
-    else:
-        items = ((reason, 1) for reason in (reasons or []))
-    for reason, n in items:
-        text = str(reason).strip() if reason is not None else ""
-        text = text or "reason_not_recorded"
-        counts[text] = counts.get(text, 0) + int(n)
-    recorded = sum(counts.values())
-    if rejected is not None and int(rejected) > recorded:
-        counts["reason_not_recorded"] = (
-            counts.get("reason_not_recorded", 0)
-            + int(rejected) - recorded
-        )
-    counts = dict(sorted(counts.items()))
+    if not isinstance(status, str):
+        return None
+    match = _SOURCE_UNAVAILABLE_RE.fullmatch(status.strip())
+    if not match:
+        return None
+    reason = status.strip()
     return {
-        "reject_reasons": sorted(counts),
-        "reject_reason_counts": counts,
+        "dataset": dataset,
+        "identity": identity,
+        "code": reason,
+        "reason": reason,
+        "http_status": int(match.group(1)) if match.group(1) else None,
+        "recorded_at": recorded_at,
+        "last_success": last_success,
     }
 
 
+def record_job_status(kind, key, status, attempted=None):
+    """Persist one refresh outcome in jobs (the status read path).
+
+    This is the persistence the API reads back: /v1/status and the
+    dataset route surface a source-unavailable reason from this
+    row, so a collector failure is visible in the API, not only
+    in the collector's exit message.
+    """
+    stamp = attempted or datetime.now(UTC).isoformat()
+    with connect() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO jobs(dataset,identity,attempted,status) "
+            "VALUES(?,?,?,?)",
+            (kind, key, stamp, status),
+        )
+        db.commit()
+    return stamp
+
+
+def record_source_unavailable(kind, key, reason, attempted=None):
+    """Record a source-unavailable failure; return its record.
+
+    The reason is sanitized to a well-formed
+    ``source_unavailable...`` code before storage; anything else
+    is stored as ``source_unavailable_transport`` so no raw
+    upstream text or secret can reach the jobs table / API.
+    """
+    record = source_unavailable_record(kind, key, reason)
+    code = record["code"] if record else "source_unavailable_transport"
+    stamp = record_job_status(kind, key, code, attempted)
+    return source_unavailable_record(kind, key, code, recorded_at=stamp)
+
+
+# Standardized reject-reason record schema (every surface that
+# reports rejected/quarantined records):
+#   reject_reasons:        sorted list of reason codes (legacy)
+#   reject_reason_counts:  {code: count} (legacy)
+#   reject_reason_records: [{"code": str, "count": int,
+#                            "example": str (optional),
+#                            "field": str (optional)}, ...]
+# Records are sorted by code, one per code, counts identical to
+# reject_reason_counts. ``example`` is a short safe locator (e.g.
+# "row:3", a symbol, a date) -- never a raw payload, URL, credential
+# or free-text upstream message; unsafe examples/fields are dropped,
+# not echoed. ``field`` names the rejected field when known.
+REJECT_REASON_RECORD_SCHEMA = {
+    "reject_reasons": "sorted list of reason codes",
+    "reject_reason_counts": "{code: count}",
+    "reject_reason_records": [
+        {"code": "str", "count": "int",
+         "example": "str, optional safe locator only",
+         "field": "str, optional rejected field name"}
+    ],
+}
+
+_SAFE_EXAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-:/]{0,79}$")
+_SAFE_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
+_UNSAFE_CODE_MARKERS = (
+    "@", "=", "bearer", "token", "password", "secret", "api_key",
+    "apikey", "authorization",
+)
+
+
+def _safe_reject_code(reason):
+    text = str(reason).strip() if reason is not None else ""
+    if not text:
+        return "reason_not_recorded"
+    lowered = text.lower()
+    if any(marker in lowered for marker in _UNSAFE_CODE_MARKERS):
+        return "reason_not_recorded"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+        return "reason_not_recorded"
+    # Legacy reason codes are preserved verbatim (some are short
+    # phrases, e.g. "duplicate day"); only over-long free text --
+    # which could be an upstream message -- is not echoed.
+    if len(text) > 128:
+        return "reason_not_recorded"
+    return text
+
+
+def _safe_reject_example(value):
+    if isinstance(value, (int,)) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if _SAFE_EXAMPLE_RE.fullmatch(text) else None
+
+
+def _safe_reject_field(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if _SAFE_FIELD_RE.fullmatch(text) else None
+
+
+def _reject_count(value, default=1):
+    if isinstance(value, bool):
+        return 0
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return default
+    return count if count > 0 else 0
+
+
+def _absorb_reject(acc, code, count, example=None, field=None):
+    count = _reject_count(count, default=0)
+    if not count:
+        return
+    code = _safe_reject_code(code)
+    entry = acc.setdefault(code, {"count": 0})
+    entry["count"] += count
+    # One capped example/field per code: first safe one wins, so
+    # merges stay deterministic and bounded.
+    if "example" not in entry:
+        safe = _safe_reject_example(example)
+        if safe is not None:
+            entry["example"] = safe
+    if "field" not in entry:
+        safe = _safe_reject_field(field)
+        if safe is not None:
+            entry["field"] = safe
+
+
+def _absorb_reject_item(acc, item, count_hint=None):
+    """Absorb one reason: string, record dict, or (code, count)."""
+    if isinstance(item, dict):
+        code = item.get("code", item.get("reason"))
+        _absorb_reject(
+            acc, code,
+            item.get("count", count_hint if count_hint is not None else 1),
+            example=item.get("example"),
+            field=item.get("field"),
+        )
+    elif isinstance(item, (list, tuple)) and len(item) == 2:
+        _absorb_reject(acc, item[0], item[1])
+    else:
+        _absorb_reject(
+            acc, item, count_hint if count_hint is not None else 1
+        )
+
+
+def reject_reason_fields(reasons, rejected=None):
+    """Agreed reject fields: reasons + counts + records.
+
+    ``reasons`` may be an iterable of per-record reason strings,
+    an iterable of record dicts ``{code|reason, count?, example?,
+    field?}``, or a ``{reason: count}`` / ``{reason: record}``
+    mapping. ``rejected`` is the surface's total rejected count
+    when it may exceed the recorded reasons (a legacy
+    verified_batches count with no rejects-table rows): the
+    unrecorded remainder is counted honestly as
+    ``reason_not_recorded`` so ``sum(counts.values())`` always
+    equals ``max(rejected, recorded)``, the reasons list is
+    exactly the counts' keys, and records carry the same
+    code/count pairs (schema: REJECT_REASON_RECORD_SCHEMA).
+    """
+    acc = {}
+    if isinstance(reasons, dict):
+        for code, value in reasons.items():
+            if isinstance(value, dict):
+                _absorb_reject(
+                    acc, code, value.get("count", 1),
+                    example=value.get("example"),
+                    field=value.get("field"),
+                )
+            else:
+                _absorb_reject(acc, code, value)
+    else:
+        for item in reasons or []:
+            _absorb_reject_item(acc, item)
+    recorded = sum(entry["count"] for entry in acc.values())
+    if rejected is not None:
+        total = _reject_count(rejected, default=0)
+        if total > recorded:
+            _absorb_reject(
+                acc, "reason_not_recorded", total - recorded
+            )
+    counts = {
+        code: acc[code]["count"] for code in sorted(acc)
+    }
+    records = []
+    for code in sorted(acc):
+        record = {"code": code, "count": acc[code]["count"]}
+        if "example" in acc[code]:
+            record["example"] = acc[code]["example"]
+        if "field" in acc[code]:
+            record["field"] = acc[code]["field"]
+        records.append(record)
+    return {
+        "reject_reasons": sorted(counts),
+        "reject_reason_counts": counts,
+        "reject_reason_records": records,
+    }
+
+
+def normalize_reject_fields(source, rejected=None):
+    """Standard triple from any surface dict carrying reject fields.
+
+    Accepts a dict with any of reject_reason_records /
+    reject_reason_counts / reject_reasons (older surfaces carry
+    only the legacy pair); counts are authoritative for totals,
+    records contribute their capped example/field. Always returns
+    all three fields, mutually consistent.
+    """
+    if not isinstance(source, dict):
+        return reject_reason_fields([], rejected)
+    if rejected is None:
+        rejected = source.get("rejected")
+    counts = source.get("reject_reason_counts")
+    records = source.get("reject_reason_records")
+    if isinstance(counts, dict) and counts:
+        by_code = {}
+        if isinstance(records, list):
+            for record in records:
+                if isinstance(record, dict):
+                    by_code.setdefault(
+                        _safe_reject_code(
+                            record.get("code", record.get("reason"))
+                        ),
+                        record,
+                    )
+        merged = []
+        for code, count in counts.items():
+            record = by_code.get(_safe_reject_code(code), {})
+            merged.append({
+                "code": code, "count": count,
+                "example": record.get("example"),
+                "field": record.get("field"),
+            })
+        return reject_reason_fields(merged, rejected)
+    if isinstance(records, list) and records:
+        return reject_reason_fields(records, rejected)
+    reasons = source.get("reject_reasons")
+    if isinstance(reasons, list) and reasons:
+        return reject_reason_fields(reasons, rejected)
+    return reject_reason_fields([], rejected)
+
+
 def merge_reject_reason_counts(count_maps):
-    """Aggregate several reject_reason_counts maps into the fields."""
-    merged = {}
-    for counts in count_maps or []:
-        for reason, n in (counts or {}).items():
-            merged[reason] = merged.get(reason, 0) + int(n)
+    """Aggregate reject evidence into the standard fields.
+
+    Each item may be a {code: count} map, a records list, or a
+    surface dict carrying reject_reason_counts/records; counts
+    add up and the first safe example/field per code is kept
+    (capped at one each), so merging never loses the record
+    shape or grows unbounded examples.
+    """
+    if isinstance(count_maps, dict):
+        count_maps = [count_maps]
+    acc = {}
+    for item in count_maps or []:
+        if isinstance(item, dict) and (
+            "reject_reason_counts" in item
+            or "reject_reason_records" in item
+            or "reject_reasons" in item
+        ):
+            fields = normalize_reject_fields(item)
+            for record in fields["reject_reason_records"]:
+                _absorb_reject_item(acc, record)
+        elif isinstance(item, (list, tuple)):
+            for record in item:
+                _absorb_reject_item(acc, record)
+        elif isinstance(item, dict):
+            for code, value in item.items():
+                if isinstance(value, dict):
+                    _absorb_reject(
+                        acc, code, value.get("count", 1),
+                        example=value.get("example"),
+                        field=value.get("field"),
+                    )
+                else:
+                    _absorb_reject(acc, code, value)
+    merged = [
+        {"code": code, **acc[code]} for code in sorted(acc)
+    ]
     return reject_reason_fields(merged)
 
 
@@ -740,7 +1011,8 @@ def parse_with_quarantine(kind, key, raw):
         if not data:
             if quarantine:
                 fields = reject_reason_fields(
-                    [reason for _locator, reason in quarantine]
+                    [{"code": reason, "example": f"row:{locator}"}
+                     for locator, reason in quarantine]
                 )
                 raise ValueError(
                     f"empty dataset: all {len(quarantine)} records "
@@ -926,7 +1198,8 @@ def save(kind, key, url, raw, retrieved_at=None, source_revision=None):
             raise
     if quarantine:
         fields = reject_reason_fields(
-            [reason for _locator, reason in quarantine]
+            [{"code": reason, "example": f"row:{locator}"}
+             for locator, reason in quarantine]
         )
         print(
             "QUARANTINE", kind, key, len(quarantine),
@@ -1008,22 +1281,20 @@ def fetch(kind, key, url):
         # Retrieval time is when the download completed, not save time.
         data = save(kind, key, url, raw, retrieved_at=datetime.now(UTC).isoformat())
     except Exception as exc:
-        with connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO jobs(dataset,identity,attempted,status) "
-                "VALUES(?,?,?,?)",
-                (
-                    kind,
-                    key,
-                    datetime.now(UTC).isoformat(),
-                    # Source-unavailable (and any error carrying a
-                    # stated reason) records that reason, not just
-                    # the exception type, so status surfaces can
-                    # state why instead of a silent empty/failed.
-                    getattr(exc, "reason", None) or type(exc).__name__,
-                ),
-            )
-            db.commit()
+        # Source-unavailable (and any error carrying a stated
+        # reason) records that reason, not just the exception
+        # type, so status/dataset surfaces can state why instead
+        # of a silent empty/failed. Only a sanitized machine code
+        # is persisted -- never upstream text or a credential.
+        reason = getattr(exc, "reason", None)
+        if source_unavailable_record(kind, key, reason):
+            record_source_unavailable(kind, key, reason)
+        elif isinstance(reason, str) and re.fullmatch(
+            r"[a-z][a-z0-9_]{0,127}", reason
+        ):
+            record_job_status(kind, key, reason)
+        else:
+            record_job_status(kind, key, type(exc).__name__)
         raise
     print(kind, key, len(raw), "bytes")
     return data
