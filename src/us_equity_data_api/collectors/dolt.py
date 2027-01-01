@@ -171,7 +171,9 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
                 raise ValueError("invalid identity or duplicate")
             seen.add((t, day))
             if not SYMBOL_RE.fullmatch(t):
-                invalid.append((t + "|" + day, "invalid symbol"))
+                # Safe locator only: the invalid symbol itself is
+                # never echoed; the day + field name it.
+                invalid.append((day, "act_symbol", "invalid symbol"))
                 continue
             try:
                 if table == "ohlcv":
@@ -225,7 +227,7 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
                         r["currency"], r["currency_basis"],
                         x.get("share_class"), is_dividend=True))
             except (ValueError, ArithmeticError, TypeError, KeyError):
-                invalid.append((t + "|" + day, "invalid values"))
+                invalid.append((f"{t}:{day}", None, "invalid values"))
                 continue
             r.update(
                 source_page=len(pages) - 1,
@@ -252,6 +254,25 @@ def ingest(table, start, end, ref, loader=fetch, store=put, commit=None):
     _store(store, "dolt", kind, partition, BASE + ref, bundle, out, invalid,
            **provenance)
     print("source count", n, "quarantined", len(invalid))
+    # Exact reject records at the source (JSON dict line + return
+    # value); counts exact, list capped with truncation stated
+    # by sec.reject_reason_fields when applicable.
+    from us_equity_data_api.collectors.sec import reject_reason_fields
+
+    summary = {
+        "provider": "dolt",
+        "kind": kind,
+        "partition": partition,
+        "rows": len(out),
+        "rejected": len(invalid),
+        **reject_reason_fields(
+            [{"record": locator, "field": field, "reason": reason}
+             for locator, field, reason in invalid],
+            source="dolt",
+        ),
+    }
+    print(json.dumps(summary), flush=True)
+    return summary
 
 
 def main():

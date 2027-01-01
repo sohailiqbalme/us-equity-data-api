@@ -2,6 +2,34 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
+## 1.4.0 — 2027-01-01
+
+GOJO fix loop round 4, against 1.3.0 re-run (90.49% from 87.54%,
+95% not met; bundle 224/243, contract 8/9, statements 655/741,
+peers 24/90). Academic gate unchanged.
+
+- Statements: `InterestExpenseNonoperating` and dividend aliases
+  added generically, tiered with scope provenance, fail-closed
+  ambiguity; portions (operating/nonoperating interest,
+  common/preferred/minority dividends) summed only same
+  filing/period/unit or scope-labelled, never as totals.
+  Audit additions: net income diluted-available, cash including
+  discontinued operations / due from banks, debt-and-capital-lease
+  and IFRS borrowings, other-PP&E/productive-asset capex.
+- Peers widening implemented + faster ingest: lightweight
+  `sic_index` table, SEC submissions bulk-zip streaming ingest
+  (local file or scoped 2 GiB download cap for that exact URL
+  only), parallel bounded per-CIK workers under a shared rate
+  limiter (default 8/s, hard max 10/s aggregate), resumable,
+  batch commits, peers lookup index-first with stored fallback.
+- Corporate actions marking truthful: collected-empty is
+  complete with stated reason, not-collected incomplete,
+  per-type splits/dividends completeness, bundle/endpoint agree.
+- Contract item 3: exact reject records
+  `{source, record, field, reason}` standardized everywhere
+  including collector CLI dicts and collector sources, counts
+  derived from records, schema documented and on `/v1/status`.
+
 ## 1.3.0 — 2027-01-01
 
 GOJO fix loop round 3, against frozen denominators (overall

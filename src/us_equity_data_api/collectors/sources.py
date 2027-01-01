@@ -1097,3 +1097,37 @@ def parse_extra_quarantine(kind, key, raw):
         quarantine = []
         return _funds(_json(raw), quarantine=quarantine), quarantine
     return parse_extra(kind, key, raw), []
+
+
+def quarantine_reject_fields(kind, quarantine):
+    """Exact reject fields for a quarantine list, at the source.
+
+    One {source, record, field, reason} record per quarantined
+    row: source is the dataset kind (e.g. "funds"), record is
+    the safe "row:<index>" locator, and field is the rejected
+    field when the reason names one (invalid_fund_cik ->
+    "cik", invalid_fund_symbol -> "symbol",
+    invalid_fund_value:<name> -> <name>); otherwise null.
+    Counts/reasons/legacy summary are counted from the records
+    (sec.reject_reason_fields); the list is capped there with
+    truncation stated, counts exact.
+    """
+    from us_equity_data_api.collectors.sec import reject_reason_fields
+
+    items = []
+    for locator, reason in quarantine or []:
+        field = None
+        if reason == "invalid_fund_cik":
+            field = "cik"
+        elif reason == "invalid_fund_symbol":
+            field = "symbol"
+        elif isinstance(reason, str) and reason.startswith(
+            "invalid_fund_value:"
+        ):
+            field = reason.split(":", 1)[1] or None
+        items.append({
+            "record": f"row:{locator}",
+            "field": field,
+            "reason": reason,
+        })
+    return reject_reason_fields(items, source=kind)

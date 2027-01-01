@@ -434,6 +434,41 @@ def annual_cost_of_revenue_selections(facts_doc, *, cik, unit="USD"):
 # local name of a us-gaap alias under an issuer-extension taxonomy
 # fills with that taxonomy recorded; invented local names are not
 # guessed at.
+#
+# Round-4 tier order for the two repeatedly missing slots:
+# - interest_expense is TOTAL interest expense. InterestExpense (the
+#   2024 taxonomy definition: operating + nonoperating) and
+#   InterestAndDebtExpense are the total tier; conflicting totals
+#   fail closed as ambiguous. InterestExpenseOperating +
+#   InterestExpenseNonoperating from one filing sum to the total
+#   (component group, only where no total is reported). A lone
+#   operating or nonoperating portion, debt-only, lease-only,
+#   deposit-only or residual "other" interest fills only as a
+#   scope-labelled alternative, in that breadth order; a portion is
+#   never relabelled the total, and InterestIncomeExpenseNet (a net
+#   figure) never fills this slot.
+# - dividends_paid is TOTAL cash dividends paid (PaymentsOfDividends
+#   covers common + preferred + noncontrolling interests; the IFRS
+#   financing-classified concept is the other total). Below the
+#   totals, in breadth order: unspecified-scope paid concepts
+#   (DividendsPaid / CashDividendsPaid -- not standard us-gaap
+#   elements, so in practice exact-name extension concepts, recorded
+#   with their taxonomy and unspecified scope), the IFRS
+#   operating-classified total, ordinary dividends, then the stated
+#   portions common, preferred, noncontrolling -- a portion fills
+#   only with its portion scope, never as the total, and common +
+#   preferred (+ noncontrolling, tried first) from one filing sum
+#   instead of the common portion alone filling. DividendsCash is
+#   last: it is cash dividends DECLARED including unpaid amounts,
+#   not cash paid, and fills only where no paid concept is reported,
+#   with that declared scope stated. Declared common/preferred
+#   concepts (DividendsCommonStock / DividendsPreferredStock, paid
+#   and unpaid, cash/stock/PIK) are not aliases at all.
+# Deliberately not aliased elsewhere: EarningsPerShareBasic never
+# fills eps_diluted, issued/weighted-average share counts never fill
+# shares_outstanding, and the noncontrolling-interest share of
+# profit never fills net_income. SG&A, interest income and current
+# debt have no slot in this registry; no slot is invented for them.
 # ---------------------------------------------------------------------------
 
 from datetime import date as _date
@@ -564,6 +599,10 @@ STATEMENT_SLOTS = {
                     "available_to_common_stockholders",
                 ),
                 _alt(
+                    "NetIncomeLossAvailableToCommonStockholdersDiluted",
+                    "available_to_common_stockholders_diluted_adjusted",
+                ),
+                _alt(
                     "ProfitLossAttributableToOwnersOfParent",
                     "attributable_to_owners_of_parent",
                     "ifrs-full",
@@ -599,6 +638,14 @@ STATEMENT_SLOTS = {
             "aliases": [
                 _alias("InterestExpense"),
                 _alias("InterestAndDebtExpense"),
+                _alt(
+                    "InterestExpenseNonoperating",
+                    "nonoperating_interest_expense",
+                ),
+                _alt(
+                    "InterestExpenseOperating",
+                    "operating_interest_expense",
+                ),
                 _alt("InterestExpenseDebt", "debt_interest"),
                 _alt("FinanceCosts", "finance_costs", "ifrs-full"),
                 _alt(
@@ -606,7 +653,18 @@ STATEMENT_SLOTS = {
                     "capital_lease_interest",
                 ),
                 _alt("InterestExpenseDeposits", "deposit_interest"),
+                _alt("InterestExpenseOther", "other_interest_expense"),
             ],
+            "component_groups": [[
+                _comp(
+                    "InterestExpenseOperating",
+                    "operating_interest_expense",
+                ),
+                _comp(
+                    "InterestExpenseNonoperating",
+                    "nonoperating_interest_expense",
+                ),
+            ]],
         },
         "research_and_development": {
             "aliases": [
@@ -667,11 +725,17 @@ STATEMENT_SLOTS = {
         "cash_and_equivalents": {"aliases": [
             _alias("CashAndCashEquivalentsAtCarryingValue"),
             _alt(
+                "CashAndCashEquivalentsAtCarryingValueIncluding"
+                "DiscontinuedOperations",
+                "including_discontinued_operations",
+            ),
+            _alt(
                 "CashCashEquivalentsRestrictedCashAndRestricted"
                 "CashEquivalents",
                 "including_restricted_cash",
             ),
             _alt("Cash", "cash_only"),
+            _alt("CashAndDueFromBanks", "cash_and_due_from_banks"),
             _alias("CashAndCashEquivalents", taxonomy="ifrs-full"),
         ]},
         "long_term_debt": {
@@ -691,8 +755,17 @@ STATEMENT_SLOTS = {
                 "DebtLongtermAndShorttermCombinedAmount",
                 "longterm_and_shortterm_combined",
             ),
+            _alt(
+                "DebtAndCapitalLeaseObligations",
+                "all_debt_including_shortterm_and_capital_leases",
+            ),
             _alt("DebtNoncurrent", "noncurrent_debt"),
             _alt("LongTermNotesPayable", "long_term_notes_payable"),
+            _alt(
+                "Borrowings",
+                "borrowings_including_current_portion",
+                "ifrs-full",
+            ),
             ],
             "component_groups": [[
                 _comp("LongTermDebtCurrent", "current_portion"),
@@ -783,6 +856,14 @@ STATEMENT_SLOTS = {
             _alt(
                 "PaymentsForCapitalImprovements", "capital_improvements"
             ),
+            _alt(
+                "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+                "other_property_plant_and_equipment",
+            ),
+            _alt(
+                "PaymentsToAcquireOtherProductiveAssets",
+                "other_productive_assets",
+            ),
             _alias(
                 "PurchaseOfPropertyPlantAndEquipmentClassifiedAs"
                 "InvestingActivities",
@@ -816,28 +897,77 @@ STATEMENT_SLOTS = {
         "dividends_paid": {
             "aliases": [
                 _alias("PaymentsOfDividends"),
-                _alt(
-                    "PaymentsOfDividendsCommonStock", "common_stock_portion"
-                ),
                 _alias(
                     "DividendsPaidClassifiedAsFinancingActivities",
                     taxonomy="ifrs-full",
+                ),
+                _alt(
+                    "DividendsPaid",
+                    "dividends_paid_scope_unspecified",
+                ),
+                _alt(
+                    "CashDividendsPaid",
+                    "cash_dividends_paid_scope_unspecified",
+                ),
+                _alt(
+                    "DividendsPaid",
+                    "dividends_paid_scope_unspecified",
+                    "ifrs-full",
                 ),
                 _alt(
                     "DividendsPaidClassifiedAsOperatingActivities",
                     "classified_as_operating_activities",
                     "ifrs-full",
                 ),
-            ],
-            "component_groups": [[
-                _comp(
+                _alt(
+                    "PaymentsOfOrdinaryDividends",
+                    "ordinary_dividends_common_preferred_"
+                    "noncontrolling",
+                ),
+                _alt(
                     "PaymentsOfDividendsCommonStock", "common_stock_portion"
                 ),
-                _comp(
+                _alt(
                     "PaymentsOfDividendsPreferredStockAndPreferenceStock",
                     "preferred_stock_portion",
                 ),
-            ]],
+                _alt(
+                    "PaymentsOfDividendsMinorityInterest",
+                    "noncontrolling_interest_portion",
+                ),
+                _alt(
+                    "DividendsCash",
+                    "cash_dividends_declared_including_unpaid",
+                ),
+            ],
+            "component_groups": [
+                [
+                    _comp(
+                        "PaymentsOfDividendsCommonStock",
+                        "common_stock_portion",
+                    ),
+                    _comp(
+                        "PaymentsOfDividendsPreferredStockAnd"
+                        "PreferenceStock",
+                        "preferred_stock_portion",
+                    ),
+                    _comp(
+                        "PaymentsOfDividendsMinorityInterest",
+                        "noncontrolling_interest_portion",
+                    ),
+                ],
+                [
+                    _comp(
+                        "PaymentsOfDividendsCommonStock",
+                        "common_stock_portion",
+                    ),
+                    _comp(
+                        "PaymentsOfDividendsPreferredStockAnd"
+                        "PreferenceStock",
+                        "preferred_stock_portion",
+                    ),
+                ],
+            ],
         },
         "share_repurchases": {"aliases": [
             _alias("PaymentsForRepurchaseOfCommonStock"),

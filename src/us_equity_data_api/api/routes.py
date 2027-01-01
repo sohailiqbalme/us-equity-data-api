@@ -27,6 +27,7 @@ from fastapi import Path as PathParam
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 
+from us_equity_data_api.collectors import peers_universe
 from us_equity_data_api.collectors import sec as ingest
 from us_equity_data_api import scheduler
 from us_equity_data_api.version import __version__
@@ -314,8 +315,9 @@ def _enrich_doc(doc, kind, key=None, complete=None, completeness_reason=None):
     if any(
         key in doc
         for key in (
-            "reject_reasons", "reject_reason_counts",
-            "reject_reason_records",
+            "reject_records", "reject_reasons",
+            "reject_reason_counts", "reject_reason_records",
+            "rejects", "quarantine",
         )
     ):
         doc.update(_reject_fields(doc))
@@ -440,9 +442,7 @@ def _observations(symbol, kind, start, end, provider, limit, offset):
             "complete": bool(result),
             "incomplete_partitions": [],
             "rejected": 0,
-            "reject_reasons": [],
-            "reject_reason_counts": {},
-            "reject_reason_records": [],
+            **provenance.empty_reject_fields(),
             "missing_reason": (
                 None if result
                 else "no_observations_for_provider_in_range"
@@ -1734,36 +1734,31 @@ def _source_unavailable(dataset, identity, status=None,
     )
 
 
-def _reject_fields(source):
-    """Standard reject triple from any surface dict (sec schema)."""
-    return ingest.normalize_reject_fields(source)
+def _reject_fields(source, source_hint=None):
+    """Consistent reject fields from any surface dict.
+
+    Exact per-record shape {source, record, field, reason} in
+    reject_records, with reject_reasons/reject_reason_counts
+    counted from those records and the legacy aggregated
+    reject_reason_records summary kept for back-compat
+    (provenance.REJECT_RECORD_SCHEMA / REJECT_FIELDS_SCHEMA).
+    Legacy shapes from collectors are normalized here, at the
+    boundary, never echoed raw.
+    """
+    return provenance.standardize_reject_fields(
+        source, source_hint=source_hint
+    )
 
 
-def _normalize_reject_surfaces(obj, _depth=0):
-    """Add reject_reason_records wherever reject fields surface.
+def _normalize_reject_surfaces(obj, source_hint=None, _depth=0):
+    """Standardize reject fields wherever they surface in ``obj``.
 
     Walks small contract structures (incomplete partitions,
     completeness layers, summaries) -- never data rows -- and
-    makes every dict carrying reject_reasons/counts also carry
-    consistent reject_reason_records. Mutates and returns obj.
+    makes every dict carrying reject fields also carry consistent
+    exact-shape reject_records. Mutates and returns obj.
     """
-    if _depth > 12:
-        return obj
-    if isinstance(obj, dict):
-        if any(
-            key in obj
-            for key in (
-                "reject_reasons", "reject_reason_counts",
-                "reject_reason_records",
-            )
-        ):
-            obj.update(_reject_fields(obj))
-        for value in obj.values():
-            _normalize_reject_surfaces(value, _depth + 1)
-    elif isinstance(obj, list):
-        for value in obj:
-            _normalize_reject_surfaces(value, _depth + 1)
-    return obj
+    return provenance.normalize_reject_surfaces(obj, source_hint)
 
 
 def _market_freshness(kind, provider, now=None):
@@ -1967,7 +1962,8 @@ def status(
                     else "WHERE provider != 'massive'"
                 )
                 reject_rows = db.execute(
-                    "SELECT provider,kind,partition,reason,count(*) "
+                    "SELECT provider,kind,partition,reason,count(*),"
+                    "min(day) "
                     f"FROM rejects {reject_where} "
                     "GROUP BY provider,kind,partition,reason"
                 ).fetchall()
@@ -1980,13 +1976,12 @@ def status(
     summary = {"fresh": 0, "stale": 0, "failed": 0, "never": 0}
     rejects_by_partition = {}
     rejects_by_group = {}
-    for provider, kind, partition, reason, count in reject_rows:
+    for provider, kind, partition, reason, count, example in reject_rows:
+        item = {"reason": reason, "count": count, "example": example}
         rejects_by_partition.setdefault(
             (provider, kind, partition), []
-        ).extend([reason] * count)
-        rejects_by_group.setdefault((provider, kind), []).extend(
-            [reason] * count
-        )
+        ).append(item)
+        rejects_by_group.setdefault((provider, kind), []).append(item)
     try:
         for ds, identity, attempted, last_status, fetched, source, digest in rows:
             max_age = max_age_for(ds)
@@ -1999,11 +1994,14 @@ def status(
                 and last_status.startswith("source_unavailable")
                 else None
             )
-            quarantined_reasons = rejects_by_partition.get(
+            quarantined_items = rejects_by_partition.get(
                 ("sec", ds, identity), []
             )
-            reject_fields = ingest.reject_reason_fields(
-                quarantined_reasons
+            quarantined_count = sum(
+                item["count"] for item in quarantined_items
+            )
+            reject_fields = provenance.standardize_reject_fields(
+                records=quarantined_items, source_hint=ds
             )
             entries.append(
                 {
@@ -2032,13 +2030,13 @@ def status(
                         recorded_at=attempted,
                         last_success=fetched,
                     ),
-                    "rejected": len(quarantined_reasons),
+                    "rejected": quarantined_count,
                     **reject_fields,
                     "completeness": completeness_fields(
                         False
                         if (
                             source_unavailable_reason
-                            or quarantined_reasons
+                            or quarantined_count
                             or not fetched
                         )
                         else None,
@@ -2047,19 +2045,19 @@ def status(
                                 "provider": "sec",
                                 "kind": ds,
                                 "partition": identity,
-                                "rejected": len(quarantined_reasons),
+                                "rejected": quarantined_count,
                                 **reject_fields,
                                 "reason": (
                                     "quarantined_records_excluded"
                                 ),
                             }
-                        ] if quarantined_reasons else [],
+                        ] if quarantined_count else [],
                         reason=(
                             source_unavailable_reason
                             or (
                                 "quarantined records excluded; "
                                 "served rest is incomplete"
-                                if quarantined_reasons
+                                if quarantined_count
                                 else "snapshot integrity verified "
                                 "on read; source coverage "
                                 "completeness not asserted"
@@ -2079,10 +2077,8 @@ def status(
                                 ),
                             },
                             "record_quarantine": {
-                                "complete": not quarantined_reasons,
-                                "rejected": len(
-                                    quarantined_reasons
-                                ),
+                                "complete": not quarantined_count,
+                                "rejected": quarantined_count,
                                 **reject_fields,
                             },
                         },
@@ -2091,7 +2087,7 @@ def status(
                         source_unavailable_reason
                         or (
                             "quarantined_records_excluded"
-                            if quarantined_reasons
+                            if quarantined_count
                             else None
                             if fetched
                             else "never_ingested_or_last_refresh_failed"
@@ -2117,9 +2113,10 @@ def status(
         for (provider, kind), group in sorted(market_groups.items()):
             max_age = max_age_for(kind)
             age = _age_seconds(group["latest"], now)
-            group_reasons = rejects_by_group.get((provider, kind), [])
-            group_reject_fields = ingest.reject_reason_fields(
-                group_reasons
+            group_items = rejects_by_group.get((provider, kind), [])
+            group_count = sum(item["count"] for item in group_items)
+            group_reject_fields = provenance.standardize_reject_fields(
+                records=group_items, source_hint=provider
             )
             market_entries.append(
                 {
@@ -2142,26 +2139,26 @@ def status(
                     "source_last_available": group["latest"],
                     "missing_reason": (
                         "quarantined_invalid_rows_excluded"
-                        if group_reasons else None
+                        if group_count else None
                     ),
-                    "rejected": len(group_reasons),
+                    "rejected": group_count,
                     **group_reject_fields,
                     "freshness": _freshness_block(kind, group["latest"], now=now),
                     "completeness": completeness_fields(
-                        False if group_reasons else None,
+                        False if group_count else None,
                         reason=(
                             "quarantined rows excluded from some "
                             "partitions; per-partition detail on "
                             "market reads"
-                            if group_reasons
+                            if group_count
                             else "per-partition completeness is "
                             "reported on market reads, not "
                             "summarised here"
                         ),
                         layers={
                             "partition": {
-                                "complete": not group_reasons,
-                                "rejected": len(group_reasons),
+                                "complete": not group_count,
+                                "rejected": group_count,
                                 **group_reject_fields,
                             },
                         },
@@ -2200,6 +2197,8 @@ def status(
             for entry in entries
             if entry["source_unavailable"]
         ],
+        "reject_record_schema": provenance.REJECT_RECORD_SCHEMA,
+        "reject_fields_schema": provenance.REJECT_FIELDS_SCHEMA,
         "reject_reason_record_schema": (
             ingest.REJECT_REASON_RECORD_SCHEMA
         ),
@@ -3460,6 +3459,521 @@ def _symbol_market_identity(symbol, index):
     return candidates[0] if candidates else None
 
 
+
+# ---------------------------------------------------------------------------
+# Corporate-action completeness marking (bundle section + endpoint
+# share this one reading, so they cannot disagree).
+#
+# A type (splits / dividends) is complete only when a source was
+# actually collected for it and every relevant collected partition
+# is certified complete: an "actions" partition is symbol-scoped
+# and covers both types (archive events / issuer page), a
+# "splits"/"dividends" partition covers its own type (symbol-scoped,
+# or a month/day/year partition covering every symbol in that
+# period). Empty is then a stated fact -- complete with
+# empty_reason "no_actions_reported_by_source" (per type:
+# "no_splits_reported_by_source" / "no_dividends_reported_by_source")
+# -- never incomplete merely for having no rows. No collected
+# partition for a type is not_collected (incomplete,
+# "<type>_not_collected"); a collected partition that is
+# unverified, certified incomplete, or has rejected rows is a
+# partial source failure (incomplete, listed in
+# incomplete_partitions). For a dated endpoint range, month/day/
+# year partitions must cover the whole range (every month, every
+# weekday, every year respectively, from one provider -- coverage
+# is never spliced across providers) or the type is incomplete
+# with "<type>_not_collected_for_full_range"; the bundle has no
+# range, so collected partitions complete it for their stated
+# scope and the scope limit is named in gap_reasons. Overall
+# complete requires both types complete for every symbol.
+# ---------------------------------------------------------------------------
+
+_ACTION_KINDS = ("splits", "dividends")
+
+
+def _action_partition_scope(kind, partition, symbol):
+    """(covered kinds, coverage) for a batch partition, or None.
+
+    Coverage is "symbol" (full symbol history), "month:YYYY-MM",
+    "day:YYYY-MM-DD" or "year:YYYY". A partition that does not
+    cover this symbol is irrelevant evidence, never counted.
+    """
+    if not isinstance(partition, str) or not partition:
+        return None
+    if kind == "actions":
+        return (_ACTION_KINDS, "symbol") if partition == symbol else None
+    if kind not in _ACTION_KINDS:
+        return None
+    if partition == symbol:
+        return ((kind,), "symbol")
+    suffix = None
+    if partition.startswith(symbol + "-"):
+        suffix = partition[len(symbol) + 1:]
+    elif re.fullmatch(r"\d{4}(-\d{2}){0,2}", partition):
+        suffix = partition
+    if suffix is None:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}", suffix):
+        return ((kind,), "month:" + suffix)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", suffix):
+        return ((kind,), "day:" + suffix)
+    if re.fullmatch(r"\d{4}", suffix):
+        return ((kind,), "year:" + suffix)
+    # Symbol-prefixed partition of unknown cadence: symbol-scoped.
+    return ((kind,), "symbol") if partition.startswith(symbol + "-") else None
+
+
+def _coverage_interval(coverage):
+    """[first, last] dates a coverage scope spans, or None=symbol."""
+    kind, _, value = coverage.partition(":")
+    if kind == "month":
+        year, month = int(value[:4]), int(value[5:7])
+        first = date(year, month, 1)
+        last = (
+            date(year + 1, 1, 1) if month == 12
+            else date(year, month + 1, 1)
+        ) - timedelta(days=1)
+        return first, last
+    if kind == "day":
+        day = date.fromisoformat(value)
+        return day, day
+    if kind == "year":
+        return date(int(value), 1, 1), date(int(value), 12, 31)
+    return None
+
+
+def _coverage_covers_range(partitions, start, end):
+    """True when one provider's complete partitions cover the range."""
+    if start is None or end is None:
+        return bool(partitions)  # bundle: collected scope, stated
+    by_provider = {}
+    for part in partitions:
+        by_provider.setdefault(part["provider"], []).append(part)
+    for parts in by_provider.values():
+        if any(part["coverage"] == "symbol" for part in parts):
+            return True
+        intervals = sorted(
+            interval for interval in (
+                _coverage_interval(part["coverage"]) for part in parts
+            ) if interval
+        )
+        # Day partitions cover weekdays (collectors skip weekends);
+        # a full weekday set covers the range.
+        days = {
+            part["coverage"][4:] for part in parts
+            if part["coverage"].startswith("day:")
+        }
+        if days:
+            span = (end - start).days + 1
+            weekdays = span // 7 * 5 + sum(
+                1 for offset in range(span % 7)
+                if (start + timedelta(days=offset)).weekday() < 5
+            ) if span <= 3660 else None
+            if weekdays is not None and len(days) >= weekdays:
+                cursor, covered = start, True
+                while cursor <= end:
+                    if (
+                        cursor.weekday() < 5
+                        and cursor.isoformat() not in days
+                    ):
+                        covered = False
+                        break
+                    cursor += timedelta(days=1)
+                if covered:
+                    return True
+        cursor = start
+        for first, last in intervals:
+            if first > cursor:
+                break
+            if last >= cursor:
+                cursor = last + timedelta(days=1)
+            if cursor > end:
+                return True
+        if cursor > end:
+            return True
+    return False
+
+
+def _not_collected_action_types(symbols, provider=None):
+    """Marking shape when no source was collected at all."""
+    by_symbol = {}
+    for symbol in symbols:
+        by_symbol[symbol] = {
+            kind: {
+                "complete": False, "status": "not_collected",
+                "count": 0, "collected_sources": [],
+                "missing_reason": f"{kind}_not_collected",
+                "empty_reason": None,
+            }
+            for kind in _ACTION_KINDS
+        }
+        by_symbol[symbol]["complete"] = False
+    return {
+        "complete": False,
+        "total_count": 0,
+        "empty_reason": None,
+        "missing_reason": "corporate_actions_not_collected",
+        "missing_reasons": [
+            "corporate_actions_not_collected",
+            "splits_not_collected", "dividends_not_collected",
+        ],
+        "gap_reasons": [],
+        "action_type_completeness": {
+            kind: {
+                "complete": False, "status": "not_collected",
+                "count": 0, "collected_sources": [],
+                "missing_reason": f"{kind}_not_collected",
+                "empty_reason": None,
+                "by_symbol": {
+                    symbol: by_symbol[symbol][kind]
+                    for symbol in symbols
+                },
+            }
+            for kind in _ACTION_KINDS
+        },
+        "by_symbol": by_symbol,
+        "collected_partitions": [],
+        "incomplete_partitions": [
+            {
+                "provider": provider, "kind": kind, "partition": None,
+                "symbol": symbol, "rejected": 0,
+                **provenance.empty_reject_fields(),
+                "reason": f"{kind}_not_collected",
+            }
+            for symbol in symbols for kind in _ACTION_KINDS
+        ],
+        "unverified_partitions": [],
+    }
+
+
+def _corporate_action_marking(db, symbols, providers, start=None,
+                              end=None):
+    """Collected-source marking for symbols over an optional range.
+
+    ``providers`` is the explicit provider list in scope, or None
+    for every stored provider (Massive hidden without display
+    authorization). Reads batches/verified status/observations
+    only; never claims complete for a source that never ran.
+    """
+    symbols = [symbol.upper() for symbol in symbols]
+    if providers is None:
+        providers = [
+            name for name in provenance.PROVIDERS
+            if name != "combined"
+            and (name != "massive" or _massive_authorized())
+        ]
+    placeholders = ",".join("?" * len(providers))
+    batch_rows = db.execute(
+        "SELECT provider,kind,partition,source,observed FROM batches "
+        f"WHERE provider IN ({placeholders}) "
+        "AND kind IN ('actions','splits','dividends') "
+        "ORDER BY provider,kind,partition",
+        providers,
+    ).fetchall()
+    collected = []
+    for provider, kind, partition, source, observed in batch_rows:
+        if provider == "massive" and not _massive_authorized():
+            continue
+        for symbol in symbols:
+            scope = _action_partition_scope(kind, partition, symbol)
+            if scope is None:
+                continue
+            covers, coverage = scope
+            interval = _coverage_interval(coverage)
+            if (
+                start is not None and interval
+                and (interval[1] < start or interval[0] > end)
+            ):
+                continue  # collected, but outside the asked range
+            collected.append({
+                "symbol": symbol, "provider": provider, "kind": kind,
+                "partition": partition, "source": source,
+                "observed": observed, "covers": list(covers),
+                "coverage": coverage,
+            })
+    status = {}
+    check = getattr(provenance, "check_partitions", None)
+    keys = sorted({
+        (part["provider"], part["kind"], part["partition"])
+        for part in collected
+    })
+    if callable(check) and keys:
+        status = check(db, keys)
+    for part in collected:
+        entry = status.get(
+            (part["provider"], part["kind"], part["partition"])
+        ) or {}
+        verified = bool(
+            entry.get("exists") and entry.get("verified")
+            and entry.get("digest_match")
+        )
+        part["verified"] = verified
+        part["complete"] = bool(verified and entry.get("complete"))
+        part["rejected"] = entry.get("rejected", 0)
+        part["_reject_fields"] = _reject_fields(entry) \
+            if entry else provenance.empty_reject_fields()
+    # Observation counts per symbol/type in scope.
+    counts = {(symbol, kind): 0 for symbol in symbols
+              for kind in _ACTION_KINDS}
+    tables = {
+        r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if "observations" in tables and symbols:
+        where = [
+            "symbol IN (%s)" % ",".join("?" * len(symbols)),
+            f"provider IN ({placeholders})",
+            "kind IN ('actions','splits','dividends')",
+        ]
+        params = [*symbols, *providers]
+        if start is not None:
+            where.append("day BETWEEN ? AND ?")
+            params += [start.isoformat(), end.isoformat()]
+        clause = " AND ".join(where)
+        try:
+            rows = db.execute(
+                "SELECT symbol,kind,"
+                "json_extract(payload,'$.type'),count(*) "
+                f"FROM observations WHERE {clause} "
+                "GROUP BY symbol,kind,json_extract(payload,'$.type')",
+                params,
+            ).fetchall()
+        except sqlite3.Error:
+            rows = [
+                (symbol, kind, None, count)
+                for symbol, kind, count in db.execute(
+                    "SELECT symbol,kind,count(*) FROM observations "
+                    f"WHERE {clause} GROUP BY symbol,kind",
+                    params,
+                )
+            ]
+        for symbol, kind, payload_type, count in rows:
+            if kind in _ACTION_KINDS:
+                counts[(symbol, kind)] += count
+            elif payload_type == "split":
+                counts[(symbol, "splits")] += count
+            elif payload_type == "dividend":
+                counts[(symbol, "dividends")] += count
+            else:
+                # Untyped actions row: count it in the total only
+                # via splits+dividends staying honest is impossible;
+                # attribute to neither type's empty claim by
+                # counting under both is worse. Track separately.
+                counts.setdefault((symbol, "untyped"), 0)
+                counts[(symbol, "untyped")] += count
+    by_symbol = {}
+    missing_reasons = []
+    gap_reasons = []
+    incomplete = []
+    unverified = []
+    seen_failed = set()
+    for symbol in symbols:
+        by_symbol[symbol] = {}
+        for kind in _ACTION_KINDS:
+            parts = [
+                part for part in collected
+                if part["symbol"] == symbol and kind in part["covers"]
+            ]
+            failed = [part for part in parts if not part["complete"]]
+            complete_parts = [
+                part for part in parts if part["complete"]
+            ]
+            count = counts.get((symbol, kind), 0)
+            sources = [
+                {
+                    "provider": part["provider"],
+                    "kind": part["kind"],
+                    "partition": part["partition"],
+                    "coverage": part["coverage"],
+                    "complete": part["complete"],
+                }
+                for part in parts
+            ]
+            if failed:
+                reason = (
+                    "partition_unverified"
+                    if any(not part["verified"] for part in failed)
+                    else "partition_incomplete"
+                )
+                entry = {
+                    "complete": False, "status": "incomplete",
+                    "count": count, "collected_sources": sources,
+                    "missing_reason": reason, "empty_reason": None,
+                }
+                for part in failed:
+                    key = (
+                        part["provider"], part["kind"],
+                        part["partition"],
+                    )
+                    if key in seen_failed:
+                        continue
+                    seen_failed.add(key)
+                    item = {
+                        "provider": part["provider"],
+                        "kind": part["kind"],
+                        "partition": part["partition"],
+                        "symbol": symbol,
+                        "rejected": part["rejected"],
+                        **part["_reject_fields"],
+                        "completeness_layers": (
+                            _normalize_reject_surfaces(
+                                (status.get(key) or {}).get(
+                                    "completeness_layers"
+                                )
+                            )
+                        ),
+                        "reason": (
+                            "partition_unverified"
+                            if not part["verified"]
+                            else "partition_incomplete"
+                        ),
+                    }
+                    incomplete.append(item)
+                    if not part["verified"]:
+                        unverified.append(item)
+            elif not parts:
+                entry = {
+                    "complete": False, "status": "not_collected",
+                    "count": count, "collected_sources": [],
+                    "missing_reason": f"{kind}_not_collected",
+                    "empty_reason": None,
+                }
+                incomplete.append({
+                    "provider": (
+                        providers[0] if len(providers) == 1 else None
+                    ),
+                    "kind": kind, "partition": None,
+                    "symbol": symbol, "rejected": 0,
+                    **provenance.empty_reject_fields(),
+                    "reason": f"{kind}_not_collected",
+                })
+            elif not _coverage_covers_range(complete_parts, start, end):
+                entry = {
+                    "complete": False, "status": "incomplete",
+                    "count": count, "collected_sources": sources,
+                    "missing_reason": (
+                        f"{kind}_not_collected_for_full_range"
+                    ),
+                    "empty_reason": None,
+                }
+                incomplete.append({
+                    "provider": (
+                        providers[0] if len(providers) == 1 else None
+                    ),
+                    "kind": kind, "partition": None,
+                    "symbol": symbol, "rejected": 0,
+                    **provenance.empty_reject_fields(),
+                    "reason": f"{kind}_not_collected_for_full_range",
+                })
+            else:
+                empty_reason = (
+                    f"no_{kind}_reported_by_source"
+                    if count == 0
+                    and not counts.get((symbol, "untyped"))
+                    else None
+                )
+                entry = {
+                    "complete": True, "status": "complete",
+                    "count": count, "collected_sources": sources,
+                    "missing_reason": None,
+                    "empty_reason": empty_reason,
+                }
+                if empty_reason:
+                    gap_reasons.append(empty_reason)
+                if start is None and not any(
+                    part["coverage"] == "symbol"
+                    for part in complete_parts
+                ):
+                    gap_reasons.append(
+                        "coverage_limited_to_collected_partitions:"
+                        + kind
+                    )
+            by_symbol[symbol][kind] = entry
+            if entry["missing_reason"] and \
+                    entry["missing_reason"] not in missing_reasons:
+                missing_reasons.append(entry["missing_reason"])
+        by_symbol[symbol]["complete"] = all(
+            by_symbol[symbol][kind]["complete"]
+            for kind in _ACTION_KINDS
+        )
+    total_count = sum(
+        counts.get((symbol, kind), 0)
+        for symbol in symbols
+        for kind in (*_ACTION_KINDS, "untyped")
+    )
+    complete = all(
+        by_symbol[symbol]["complete"] for symbol in symbols
+    ) and bool(symbols)
+    if not collected and total_count == 0:
+        missing_reasons = [
+            "corporate_actions_not_collected",
+            *[reason for reason in missing_reasons
+              if reason != "corporate_actions_not_collected"],
+        ]
+    empty_reason = (
+        "no_actions_reported_by_source"
+        if complete and total_count == 0 else None
+    )
+    if empty_reason and empty_reason not in gap_reasons:
+        gap_reasons.insert(0, empty_reason)
+    action_types = {}
+    for kind in _ACTION_KINDS:
+        entries = [by_symbol[symbol][kind] for symbol in symbols]
+        type_complete = bool(entries) and all(
+            entry["complete"] for entry in entries
+        )
+        type_status = (
+            "complete" if type_complete
+            else "not_collected"
+            if entries and all(
+                entry["status"] == "not_collected"
+                for entry in entries
+            )
+            else "incomplete"
+        )
+        type_missing = next(
+            (entry["missing_reason"] for entry in entries
+             if entry["missing_reason"]),
+            None,
+        )
+        type_count = sum(entry["count"] for entry in entries)
+        action_types[kind] = {
+            "complete": type_complete, "status": type_status,
+            "count": type_count,
+            "collected_sources": [
+                source for entry in entries
+                for source in entry["collected_sources"]
+            ],
+            "missing_reason": type_missing,
+            "empty_reason": (
+                f"no_{kind}_reported_by_source"
+                if type_complete and type_count == 0 else None
+            ),
+            "by_symbol": {
+                symbol: by_symbol[symbol][kind] for symbol in symbols
+            },
+        }
+    public_collected = [
+        {key: value for key, value in part.items()
+         if not key.startswith("_")}
+        for part in collected
+    ]
+    return {
+        "complete": complete,
+        "total_count": total_count,
+        "empty_reason": empty_reason,
+        "missing_reason": missing_reasons[0] if missing_reasons else None,
+        "missing_reasons": missing_reasons,
+        "gap_reasons": list(dict.fromkeys(gap_reasons)),
+        "action_type_completeness": action_types,
+        "by_symbol": by_symbol,
+        "collected_partitions": public_collected,
+        "incomplete_partitions": incomplete,
+        "unverified_partitions": unverified,
+    }
+
+
 def _market_response(
     symbol,
     kind,
@@ -3472,7 +3986,21 @@ def _market_response(
     hint=None,
     index=None,
 ):
-    """Shared symbol/CIK market read: pinning + incomplete semantics."""
+    """Shared symbol/CIK market read: pinning + incomplete semantics.
+
+    Corporate actions (kind="actions") carry the shared
+    collected-source marking (_corporate_action_marking, the same
+    reading as the bundle section): empty from a collected source
+    is a 200 complete response with empty_reason
+    "no_actions_reported_by_source", splits/dividends are marked
+    separately in action_type_completeness, a type never collected
+    or a partial source failure is incomplete; a certified
+    incomplete/unverified partition keeps the 409-by-default
+    contract, while missing type/range coverage serves flagged
+    complete=false rows (or an empty list) with the missing
+    reason stated, and nothing collected at all stays
+    404 NO_OBSERVATIONS.
+    """
     end = end or date.today()
     start = start or (end - timedelta(days=MARKET_MAX_DAYS))
     _check_period(start, end, MARKET_MAX_DAYS)
@@ -3485,10 +4013,60 @@ def _market_response(
     rows, total, meta = _observations(
         symbol.upper(), kind, start.isoformat(), end.isoformat(), provider, limit, offset
     )
+    marking = None
+    complete = meta["complete"]
+    partition_complete = meta["complete"]
+    incomplete_partitions = meta["incomplete_partitions"]
+    rejected = meta.get("rejected", 0)
+    reject_fields = _reject_fields(meta)
+    if kind == "actions":
+        with closing(_connect(readonly=True)) as db:
+            marking = _corporate_action_marking(
+                db, [symbol.upper()],
+                meta["providers_included"], start, end,
+            )
+        if not total and not marking["collected_partitions"]:
+            # Source never ran for this symbol/provider/range:
+            # unavailable, never an empty-but-complete claim.
+            raise HTTPException(404, "NO_OBSERVATIONS")
+        seen = {
+            (item.get("provider"), item.get("kind"),
+             item.get("partition"), item.get("reason"))
+            for item in incomplete_partitions
+            if isinstance(item, dict)
+        }
+        for item in marking["incomplete_partitions"]:
+            key = (
+                item.get("provider"), item.get("kind"),
+                item.get("partition"), item.get("reason"),
+            )
+            if key not in seen:
+                incomplete_partitions.append(item)
+                seen.add(key)
+        partition_complete = bool(
+            meta["complete"]
+            and not any(
+                item.get("reason") in (
+                    "partition_incomplete", "partition_unverified",
+                )
+                for item in marking["incomplete_partitions"]
+            )
+        )
+        complete = bool(partition_complete and marking["complete"])
+        rejected = sum(
+            item.get("rejected", 0)
+            for item in incomplete_partitions
+            if isinstance(item, dict)
+        )
+        reject_fields = provenance.merge_reject_fields(
+            incomplete_partitions
+        )
     _reject_incomplete(
-        meta["complete"], meta["incomplete_partitions"], include_incomplete
+        partition_complete, incomplete_partitions,
+        include_incomplete,
+        missing_reason=marking["missing_reason"] if marking else None,
     )
-    if not total:
+    if not total and kind != "actions":
         # No observations for the pinned provider in range.
         raise HTTPException(404, "NO_OBSERVATIONS")
     with closing(_connect(readonly=True)) as db:
@@ -3503,7 +4081,9 @@ def _market_response(
             if provider in ("archive", "combined")
             else []
         )
-    if rows and offset + len(rows) >= total:
+    if not total:
+        last = None
+    elif rows and offset + len(rows) >= total:
         last = rows[-1].get("date") if isinstance(rows[-1], dict) else None
     else:
         tail, _, _ = _observations(
@@ -3517,12 +4097,82 @@ def _market_response(
         rows = _enrich_action_rows(rows, index, hint=hint)
     providers, attributions = _attribution(rows)
     sources = _row_sources(rows)
+    collected_sources = []
+    collected_observed = []
+    if marking:
+        collected_sources = sorted({
+            part["source"] for part in marking["collected_partitions"]
+            if part.get("source")
+        })
+        collected_observed = [
+            part["observed"]
+            for part in marking["collected_partitions"]
+            if part.get("observed")
+        ]
+        if not providers:
+            providers = sorted({
+                part["provider"]
+                for part in marking["collected_partitions"]
+            })
+            attributions = list(providers)
+        if not sources:
+            sources = collected_sources
     freshness = _market_freshness(kind, provider)
     missing_reason = None
     if quarantined:
         missing_reason = "quarantined_invalid_rows_excluded"
-    elif not rows:
+    elif marking and not marking["complete"]:
+        missing_reason = marking["missing_reason"]
+    elif not rows and total:
         missing_reason = "offset_beyond_total"
+    action_fields = {}
+    if marking:
+        action_fields = {
+            "action_type_completeness": (
+                marking["action_type_completeness"]
+            ),
+            "collected_partitions": marking["collected_partitions"],
+            "empty_reason": marking["empty_reason"],
+            "gap_reasons": marking["gap_reasons"],
+            "missing_reasons": marking["missing_reasons"],
+        }
+    completeness_layers = {
+        "verification": {
+            "complete": not any(
+                isinstance(item, dict)
+                and item.get("reason") == "partition_unverified"
+                for item in incomplete_partitions
+            ),
+        },
+        "partition": {
+            "complete": complete,
+            "rejected": rejected,
+            **reject_fields,
+        },
+    }
+    if marking:
+        completeness_layers["corporate_action_coverage"] = {
+            "complete": marking["complete"],
+            "missing_reasons": marking["missing_reasons"],
+            "gap_reasons": marking["gap_reasons"],
+            "empty_reason": marking["empty_reason"],
+            "action_type_completeness": (
+                marking["action_type_completeness"]
+            ),
+        }
+    if complete and marking and marking["empty_reason"]:
+        completeness_reason = (
+            "no actions reported by collected source; "
+            "empty result is complete for the collected scope"
+        )
+    elif complete:
+        completeness_reason = None
+    elif marking and marking["missing_reason"]:
+        completeness_reason = marking["missing_reason"]
+    else:
+        completeness_reason = (
+            "incomplete partitions included by explicit opt-in"
+        )
     return {
         "provider": provider,
         "providers_included": meta["providers_included"],
@@ -3536,10 +4186,11 @@ def _market_response(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "complete": meta["complete"],
-        "incomplete_partitions": meta["incomplete_partitions"],
-        "rejected": meta.get("rejected", 0),
-        **_reject_fields(meta),
+        "complete": complete,
+        "incomplete_partitions": incomplete_partitions,
+        "rejected": rejected,
+        **reject_fields,
+        **action_fields,
         "last_observation": last,
         "as_of": end,
         "quarantined_dates": quarantined,
@@ -3549,34 +4200,21 @@ def _market_response(
         **_envelope(
             source_url=sources[0] if len(sources) == 1 else None,
             sources=sources,
-            retrieved_at=_max_stamp(rows) or freshness.get("last_success"),
-            freshness=freshness,
-            complete=meta["complete"],
-            incomplete_partitions=meta["incomplete_partitions"],
-            completeness_reason=(
-                None
-                if meta["complete"]
-                else "incomplete partitions included by explicit opt-in"
+            retrieved_at=(
+                _max_stamp(rows)
+                or (max(collected_observed) if collected_observed else None)
+                or freshness.get("last_success")
             ),
+            freshness=freshness,
+            complete=complete,
+            incomplete_partitions=incomplete_partitions,
+            completeness_reason=completeness_reason,
             content_sha256=fingerprint(rows),
             hash_scope="returned rows page",
             missing_reason=missing_reason,
             source_last_available=last,
             provider=provider,
-            completeness_layers={
-                "verification": {
-                    "complete": not any(
-                        isinstance(item, dict)
-                        and item.get("reason") == "partition_unverified"
-                        for item in meta["incomplete_partitions"]
-                    ),
-                },
-                "partition": {
-                    "complete": meta["complete"],
-                    "rejected": meta.get("rejected", 0),
-                    **_reject_fields(meta),
-                },
-            },
+            completeness_layers=completeness_layers,
         ),
     }
 
@@ -3966,6 +4604,13 @@ def session_rows(
                 "certification and trigger-invalidated on write"
             ),
             "data": records,
+            # A collected month partition with no rows is complete
+            # with a stated empty reason, not offset/missing.
+            "empty_reason": (
+                f"no_{kind}_reported_by_source"
+                if kind != "prices" and n == 0 and complete
+                else None
+            ),
             **_identity_summary(records, index),
             **_envelope(
                 source_url=source,
@@ -3980,7 +4625,10 @@ def session_rows(
                 ),
                 content_sha256=digest,
                 hash_scope="source batch raw bytes",
-                missing_reason=None if records else "offset_beyond_total",
+                missing_reason=(
+                    None if records or n == 0
+                    else "offset_beyond_total"
+                ),
                 source_last_available=part,
                 provider="dolt",
             ),
@@ -4005,14 +4653,17 @@ def session_gaps(
     # (summary/details/layers), without touching data rows.
     for _key in (
         "summary", "incomplete_partition_details",
-        "completeness_layers", "reject_reasons",
+        "completeness_layers", "reject_records", "reject_reasons",
         "reject_reason_counts", "reject_reason_records",
     ):
         if _key in report:
             _normalize_reject_surfaces(report[_key])
     if any(
         _key in report
-        for _key in ("reject_reasons", "reject_reason_counts")
+        for _key in (
+            "reject_records", "reject_reasons",
+            "reject_reason_counts",
+        )
     ):
         report.update(_reject_fields(report))
     report.setdefault("total", len(report["data"]))
@@ -4690,11 +5341,39 @@ def _facts_summary(doc, sic=None):
 
 
 def _bundle_market_summary(tickers, kind, provider):
-    """Per-symbol/per-provider summary; providers never merged."""
+    """Per-symbol/per-provider summary; providers never merged.
+
+    Corporate actions use the shared collected-source marking
+    (_corporate_action_marking, same as the corporate-actions
+    endpoint): collected-but-empty is complete with
+    empty_reason "no_actions_reported_by_source", splits and
+    dividends are marked separately, not-collected and partial
+    source failures are incomplete with stated missing reasons,
+    and collected empty partitions appear in by_symbol_provider
+    with count 0 so the section never claims complete for a
+    source that never ran.
+    """
+    def missing_data():
+        data = {"by_symbol_provider": [], "provider": provider}
+        if kind != "prices":
+            marking = _not_collected_action_types(tickers, provider)
+            data.update({
+                "action_type_completeness": (
+                    marking["action_type_completeness"]
+                ),
+                "collected_partitions": [],
+                "empty_reason": None,
+                "gap_reasons": [],
+                "incomplete_partitions": (
+                    marking["incomplete_partitions"]
+                ),
+                "unverified_partitions": [],
+            })
+        return data
+
     if not tickers:
         return _missing_section(
-            "no_ticker_in_directory_for_cik",
-            data={"by_symbol_provider": [], "provider": provider},
+            "no_ticker_in_directory_for_cik", data=missing_data(),
         )
     if provider == "massive" and not _massive_authorized():
         raise HTTPException(403, "DISPLAY_RIGHTS_REQUIRED")
@@ -4703,9 +5382,9 @@ def _bundle_market_summary(tickers, kind, provider):
         db = _connect(readonly=True)
     except (FileNotFoundError, sqlite3.Error):
         return _missing_section(
-            "market_tables_not_ingested",
-            data={"by_symbol_provider": [], "provider": provider},
+            "market_tables_not_ingested", data=missing_data(),
         )
+    marking = None
     with closing(db):
         tables = {
             r[0]
@@ -4715,8 +5394,7 @@ def _bundle_market_summary(tickers, kind, provider):
         }
         if not {"observations", "batches"} <= tables:
             return _missing_section(
-                "market_tables_not_ingested",
-                data={"by_symbol_provider": [], "provider": provider},
+                "market_tables_not_ingested", data=missing_data(),
             )
         _register_massive(db)
         where = [
@@ -4786,7 +5464,8 @@ def _bundle_market_summary(tickers, kind, provider):
                 "retrieved_at": observed,
                 "sources": entry_sources,
                 "missing_reason": None,
-                "_partitions": entry_partitions,
+                "partitions": entry_partitions,
+                "collected": True,
             }
             if kind == "prices":
                 # Summary rows are price rows for provenance: provider
@@ -4858,32 +5537,193 @@ def _bundle_market_summary(tickers, kind, provider):
                             "reason": "partition_incomplete",
                         }
                     )
+        if kind != "prices":
+            marking = _corporate_action_marking(
+                db, tickers,
+                providers_included(provider) if provider else None,
+            )
+            # Collected-but-empty partitions are evidence, listed
+            # with count 0; sources/retrieved follow the batch.
+            known = {
+                (entry["symbol"], entry["provider"], entry["kind"])
+                for entry in entries
+            }
+            grouped = {}
+            for part in marking["collected_partitions"]:
+                grouped.setdefault(
+                    (part["symbol"], part["provider"], part["kind"]),
+                    [],
+                ).append(part)
+                if part.get("source"):
+                    sources.add(part["source"])
+                if part.get("observed"):
+                    retrieved.append(part["observed"])
+            for (symbol, prov, obs_kind), parts in sorted(
+                grouped.items()
+            ):
+                if (symbol, prov, obs_kind) in known:
+                    continue
+                entries.append({
+                    "symbol": symbol,
+                    "provider": prov,
+                    "provider_missing_reason": None,
+                    "kind": obs_kind,
+                    "count": 0,
+                    "first_date": None,
+                    "last_date": None,
+                    "source_last_available": None,
+                    "source_last_available_date": None,
+                    "retrieved_at": max(
+                        (part["observed"] for part in parts
+                         if part.get("observed")),
+                        default=None,
+                    ),
+                    "sources": sorted({
+                        part["source"] for part in parts
+                        if part.get("source")
+                    }),
+                    "missing_reason": (
+                        "no_actions_reported_by_source"
+                        if all(part["complete"] for part in parts)
+                        else "partition_incomplete"
+                    ),
+                    "partitions": sorted({
+                        part["partition"] for part in parts
+                    }),
+                    "collected": True,
+                    "adjustment_basis": None,
+                    "adjustment_basis_missing_reason": (
+                        "not_a_price_row"
+                    ),
+                })
+            entries.sort(
+                key=lambda entry: (
+                    entry["symbol"], entry["provider"], entry["kind"]
+                )
+            )
+            # Merge marking failures/coverage gaps with the
+            # observation-partition lists, deduplicated, so the
+            # section, its completeness block and the bundle
+            # incomplete_sections list all agree.
+            seen = {
+                (item.get("provider"), item.get("kind"),
+                 item.get("partition"), item.get("reason"))
+                for item in incomplete + unverified
+            }
+            for item in marking["incomplete_partitions"]:
+                if item.get("reason") == "partition_unverified":
+                    continue  # listed under unverified_partitions
+                key = (
+                    item.get("provider"), item.get("kind"),
+                    item.get("partition"), item.get("reason"),
+                )
+                if key not in seen:
+                    incomplete.append(item)
+                    seen.add(key)
+            seen_unverified = {
+                (item.get("provider"), item.get("kind"),
+                 item.get("partition"))
+                for item in unverified
+            }
+            for item in marking["unverified_partitions"]:
+                key = (
+                    item.get("provider"), item.get("kind"),
+                    item.get("partition"),
+                )
+                if key not in seen_unverified:
+                    unverified.append(item)
+                    seen_unverified.add(key)
         for entry in entries:
-            partitions = entry.pop("_partitions", [])
+            partitions = entry.get("partitions", [])
             entry_incomplete = [
                 item
                 for item in incomplete + unverified
-                if item["provider"] == entry["provider"]
-                and item["kind"] == entry["kind"]
-                and item["partition"] in partitions
+                if item.get("provider") == entry["provider"]
+                and item.get("kind") == entry["kind"]
+                and item.get("partition") in partitions
             ]
             entry["complete"] = bool(partitions) and not entry_incomplete
             entry["incomplete_partitions"] = entry_incomplete
     last_date = max(
         (e["last_date"] for e in entries if e["last_date"]), default=None
     )
-    missing_reason = None
-    if not entries:
-        missing_reason = (
-            "no_price_observations_for_tickers"
-            if kind == "prices"
-            else "no_corporate_action_observations_for_tickers"
-        )
-    elif unverified:
-        missing_reason = "unverified_partitions_present"
-    elif incomplete:
-        missing_reason = "incomplete_partitions_present"
     freshness = _market_freshness(kind, provider or "combined")
+    if kind == "prices":
+        missing_reason = None
+        if not entries:
+            missing_reason = "no_price_observations_for_tickers"
+        elif unverified:
+            missing_reason = "unverified_partitions_present"
+        elif incomplete:
+            missing_reason = "incomplete_partitions_present"
+        complete = bool(entries) and not incomplete and not unverified
+        return _bundle_section(
+            {
+                "provider": provider,
+                "provider_semantics": (
+                    _provider_semantics(provider)
+                    if provider
+                    else "no provider pinned: summaries are listed per "
+                    "symbol and provider separately, never merged"
+                ),
+                "providers_included": (
+                    providers_included(provider)
+                    if provider
+                    else sorted({e["provider"] for e in entries})
+                ),
+                "by_symbol_provider": entries,
+                "incomplete_partitions": incomplete,
+                "unverified_partitions": unverified,
+                "source_last_available_date": last_date,
+                "stale": market.price_freshness(last_date)["stale"],
+            },
+            complete=complete,
+            completeness_reason=missing_reason,
+            incomplete_partitions=incomplete + unverified,
+            sources=sorted(sources),
+            retrieved_at=max(retrieved) if retrieved else None,
+            freshness=freshness,
+            missing_reason=missing_reason,
+            source_last_available=last_date,
+            reject_source={
+                **provenance.merge_reject_fields(
+                    incomplete + unverified
+                ),
+                "rejected": sum(
+                    item.get("rejected", 0)
+                    for item in incomplete + unverified
+                ),
+            },
+        )
+    # Corporate actions: marking decides, lists already merged.
+    complete = bool(
+        marking["complete"] and not incomplete and not unverified
+    )
+    if complete:
+        missing_reason = None
+        missing_reasons = []
+        completeness_reason = (
+            "no actions reported by collected source; "
+            "empty result is complete for the collected scope"
+            if marking["empty_reason"] else None
+        )
+        section_status = "complete"
+    else:
+        if not marking["collected_partitions"] and not entries:
+            missing_reason = (
+                "no_corporate_action_observations_for_tickers"
+            )
+            section_status = "unavailable"
+        else:
+            missing_reason = marking["missing_reason"] or (
+                "unverified_partitions_present" if unverified
+                else "incomplete_partitions_present"
+            )
+            section_status = "incomplete"
+        missing_reasons = list(dict.fromkeys(
+            [missing_reason, *marking["missing_reasons"]]
+        ))
+        completeness_reason = missing_reason
     return _bundle_section(
         {
             "provider": provider,
@@ -4899,25 +5739,30 @@ def _bundle_market_summary(tickers, kind, provider):
                 else sorted({e["provider"] for e in entries})
             ),
             "by_symbol_provider": entries,
+            "action_type_completeness": (
+                marking["action_type_completeness"]
+            ),
+            "collected_partitions": marking["collected_partitions"],
+            "empty_reason": marking["empty_reason"],
+            "gap_reasons": marking["gap_reasons"],
             "incomplete_partitions": incomplete,
             "unverified_partitions": unverified,
             "source_last_available_date": last_date,
-            "stale": (
-                market.price_freshness(last_date)["stale"]
-                if kind == "prices"
-                else freshness.get("stale")
-            ),
+            "stale": freshness.get("stale"),
         },
-        complete=bool(entries) and not incomplete and not unverified,
-        completeness_reason=missing_reason,
+        complete=complete,
+        completeness_reason=completeness_reason,
         incomplete_partitions=incomplete + unverified,
         sources=sorted(sources),
         retrieved_at=max(retrieved) if retrieved else None,
         freshness=freshness,
         missing_reason=missing_reason,
+        missing_reasons=missing_reasons,
+        gap_reasons=marking["gap_reasons"],
         source_last_available=last_date,
+        section_status=section_status,
         reject_source={
-            **ingest.merge_reject_reason_counts(
+            **provenance.merge_reject_fields(
                 incomplete + unverified
             ),
             "rejected": sum(
@@ -4926,6 +5771,7 @@ def _bundle_market_summary(tickers, kind, provider):
             ),
         },
     )
+
 
 
 def _macro_references():
@@ -5342,6 +6188,120 @@ def _same_sic_candidates(cik_key, sic, index):
     return candidates, universe, missing_reason
 
 
+def _peers_lookup(cik_key, index, legacy_candidates,
+                  legacy_universe, legacy_missing_reason):
+    """Same-SIC peers via peers_universe.find_same_sic_peers.
+
+    The SIC index is consulted first and stored submissions are
+    the fallback inside that function; its candidates/count/
+    source/universe are mapped onto the existing peers_inputs
+    fields additively. Legacy stored-scan candidates enrich the
+    mapped candidates (exchanges, directory join, stored stamps)
+    and the legacy universe counts (scanned/with-SIC/unreadable/
+    directory) are kept alongside the index counts, so existing
+    consumers see the same fields plus candidate_source and the
+    sic_index counts. Returns (candidates, count, returned,
+    truncated, source, universe, missing_reason).
+    """
+    legacy_by_cik = {c["cik"]: c for c in legacy_candidates}
+    try:
+        result = peers_universe.find_same_sic_peers(
+            cik=cik_key, limit=PEERS_CANDIDATE_LIMIT
+        )
+    except (ValueError, OSError, sqlite3.Error):
+        result = None
+    if not isinstance(result, dict) or (
+        result.get("missing_reason") == "database_not_ingested"
+        and legacy_candidates
+    ):
+        # Lookup unavailable: the verified stored scan stands,
+        # stated as the candidate source rather than hidden.
+        universe = dict(legacy_universe)
+        universe["candidate_source"] = (
+            "stored_submissions" if legacy_candidates else None
+        )
+        return (
+            legacy_candidates[:PEERS_CANDIDATE_LIMIT],
+            len(legacy_candidates),
+            min(len(legacy_candidates), PEERS_CANDIDATE_LIMIT),
+            len(legacy_candidates) > PEERS_CANDIDATE_LIMIT,
+            universe["candidate_source"],
+            universe,
+            legacy_missing_reason,
+        )
+    candidates = []
+    for candidate in result.get("candidates") or []:
+        if not isinstance(candidate, dict) or not candidate.get("cik"):
+            continue
+        base = dict(legacy_by_cik.get(candidate["cik"], {}))
+        directory_rows = index["by_cik"].get(candidate["cik"], [])
+        merged = {**base, **candidate}
+        merged["tickers"] = sorted({
+            t.strip().upper()
+            for t in merged.get("tickers") or []
+            if isinstance(t, str) and t.strip()
+        })
+        merged.setdefault("exchanges", [])
+        merged["industry_description"] = (
+            candidate.get("sic_description")
+            or base.get("industry_description")
+        )
+        merged["classification_retrieved_at"] = (
+            candidate.get("retrieved_at")
+            or base.get("classification_retrieved_at")
+        )
+        merged.setdefault("classification_stored_at", None)
+        merged["in_directory"] = bool(directory_rows)
+        merged["directory_tickers"] = sorted(
+            {row["ticker"] for row in directory_rows}
+        )
+        merged["directory_names"] = sorted({
+            row["name"] for row in directory_rows if row.get("name")
+        })
+        merged["directory_exchanges"] = sorted({
+            row["exchange"]
+            for row in directory_rows if row.get("exchange")
+        })
+        candidates.append(merged)
+    source = result.get("candidate_source")
+    result_universe = result.get("candidate_universe") or {}
+    universe = {**result_universe, **legacy_universe}
+    for key in ("sic_index_company_count",
+                "sic_index_with_sic_count"):
+        if key in result_universe:
+            universe[key] = result_universe[key]
+    universe["candidate_source"] = source
+    if source == "sic_index":
+        universe["basis"] = "sic_index_joined_to_directory"
+        if result_universe.get("scope_note"):
+            universe["scope_note"] = result_universe["scope_note"]
+    count = result.get("candidate_count")
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < len(candidates):
+        count = len(candidates)
+    if candidates:
+        missing_reason = None
+    elif result.get("missing_reason") == (
+        "no_same_sic_company_in_sic_index_or_stored_submissions"
+    ) and not result_universe.get("sic_index_company_count"):
+        # No index was consulted in effect: keep the established
+        # stored-universe wording for existing consumers.
+        missing_reason = legacy_missing_reason
+    else:
+        missing_reason = (
+            result.get("missing_reason") or legacy_missing_reason
+        )
+    return (
+        candidates,
+        count,
+        len(candidates),
+        bool(result.get("candidates_truncated")) or count > len(candidates),
+        source,
+        universe,
+        missing_reason,
+    )
+
+
 @app.get("/v1/companies/{cik}/bundle")
 def company_bundle(
     cik: str = CIK_PARAM,
@@ -5671,8 +6631,16 @@ def company_bundle(
     else:
         industry_reason = "sic_not_stated_in_stored_submissions"
     sector_reason = "sector_not_stated_in_stored_snapshot_not_derived_from_sic"
-    peer_candidates, peer_universe, peer_missing_reason = (
+    legacy_candidates, legacy_universe, legacy_missing_reason = (
         _same_sic_candidates(cik_key, sic, index)
+    )
+    (
+        peer_candidates, peer_candidate_count,
+        peer_candidates_returned, peer_candidates_truncated,
+        peer_candidate_source, peer_universe, peer_missing_reason,
+    ) = _peers_lookup(
+        cik_key, index, legacy_candidates, legacy_universe,
+        legacy_missing_reason,
     )
     peer_sources = sorted(
         {
@@ -5680,8 +6648,8 @@ def company_bundle(
             for source in [
                 classification_source,
                 *(
-                    c["classification_source"]
-                    for c in peer_candidates[:PEERS_CANDIDATE_LIMIT]
+                    c.get("classification_source")
+                    for c in peer_candidates
                 ),
             ]
             if source
@@ -5704,19 +6672,22 @@ def company_bundle(
                 "classification_version": None,
                 "note": (
                     "peers identity inputs only; same-SIC candidates "
-                    "from the stored submissions universe, sorted by "
+                    "from the SIC index when it has any, otherwise "
+                    "the stored submissions universe, sorted by "
                     "CIK; no ranking or scoring"
                 ),
                 "candidate_universe": peer_universe,
-                "same_industry_candidates": peer_candidates[
-                    :PEERS_CANDIDATE_LIMIT
-                ],
-                "same_industry_candidate_count": len(peer_candidates),
-                "same_industry_candidates_returned": min(
-                    len(peer_candidates), PEERS_CANDIDATE_LIMIT
+                "candidate_source": peer_candidate_source,
+                "same_industry_candidate_source": (
+                    peer_candidate_source
+                ),
+                "same_industry_candidates": peer_candidates,
+                "same_industry_candidate_count": peer_candidate_count,
+                "same_industry_candidates_returned": (
+                    peer_candidates_returned
                 ),
                 "same_industry_candidates_truncated": (
-                    len(peer_candidates) > PEERS_CANDIDATE_LIMIT
+                    peer_candidates_truncated
                 ),
                 "same_industry_candidates_missing_reason": (
                     peer_missing_reason

@@ -166,6 +166,26 @@ def scan(years, path=None):
         for item in failures:
             print("UNAVAILABLE", *item)
         if failures:
+            # Exact reject records at the source; the free-text
+            # "unknown: ..." detail is never echoed as a reason.
+            print(json.dumps({
+                "provider": "archive",
+                "rejected": len(failures),
+                **reject_reason_fields(
+                    [{
+                        "record": (
+                            f"{symbol}:{year}" if year is not None
+                            else symbol
+                        ),
+                        "reason": (
+                            reason if reason in (
+                                "invalid symbol", "not_in_source",
+                            ) else "partition_unavailable"
+                        ),
+                    } for symbol, year, reason in failures],
+                    source="archive",
+                ),
+            }), flush=True)
             raise SystemExit(2)
 
 
@@ -297,23 +317,27 @@ def identity_backfill(db=None, dry_run=False, providers=None):
                 ):
                     verified[row[:3]] = row[3:]
         rejects = {}
-        reject_reasons = {}
+        reject_items = {}
         if "rejects" in tables:
             columns = {
                 r[1] for r in db.execute("PRAGMA table_info(rejects)")
             }
             reason_expr = "reason" if "reason" in columns else "NULL"
-            for provider, kind, partition, reason, n in db.execute(
-                f"SELECT provider,kind,partition,{reason_expr},count(*) "
-                f"FROM rejects GROUP BY provider,kind,partition,{reason_expr}"
+            day_expr = "day" if "day" in columns else "NULL"
+            for provider, kind, partition, day, reason in db.execute(
+                f"SELECT provider,kind,partition,{day_expr},"
+                f"{reason_expr} FROM rejects ORDER BY "
+                f"provider,kind,partition,{day_expr},{reason_expr}"
             ):
                 key = (provider, kind, partition)
-                rejects[key] = rejects.get(key, 0) + n
-                reject_reasons.setdefault(key, []).extend([reason] * n)
+                rejects[key] = rejects.get(key, 0) + 1
+                reject_items.setdefault(key, []).append(
+                    {"record": day, "reason": reason}
+                )
 
         def reject_entry(key, rejected, unenrichable_rows):
             fields = reject_reason_fields(
-                reject_reasons.get(key, []), rejected
+                reject_items.get(key, []), rejected, source=key[0]
             )
             return {
                 "rejected": rejected,
@@ -516,10 +540,7 @@ def identity_backfill(db=None, dry_run=False, providers=None):
             "rejected": sum(
                 item["rejected"] for item in incomplete_partitions
             ),
-            **merge_reject_reason_counts(
-                item["reject_reason_counts"]
-                for item in incomplete_partitions
-            ),
+            **merge_reject_reason_counts(incomplete_partitions),
             "scope": "Identity only where a source states it; missing "
                      "identity stays null with missing_reason and "
                      "incomplete_for_valuation. Currency/MIC are never "

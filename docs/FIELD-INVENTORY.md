@@ -1,7 +1,7 @@
-# Field inventory — US Equity Data API 1.3.0
+# Field inventory — US Equity Data API 1.4.0
 
 Per-dataset / per-endpoint inventory of every field this package serves,
-derived from the code at version 1.3.0 (`src/us_equity_data_api/version.py`),
+derived from the code at version 1.4.0 (`src/us_equity_data_api/version.py`),
 including the additive same-SIC peers-inputs expansion (§8), which is
 not yet in a numbered release
 and the pinned `openapi.json` (32 paths, 32 `GET` operations, no response
@@ -1508,3 +1508,36 @@ Rules per category:
   stale snapshot is served flagged incomplete with the reason,
   and a fresh snapshot shows the record without being forced
   incomplete.
+
+## 20. Round-4 additions (1.4.0)
+
+- **Statements (§4.3):** `InterestExpenseNonoperating` /
+  `InterestExpenseOperating` / `InterestExpenseOther` are
+  scope-labelled portions of `interest_expense` (operating +
+  nonoperating summed only same filing/period/unit).
+  `dividends_paid` alternatives: `DividendsPaid`,
+  `CashDividendsPaid`, IFRS `DividendsPaid` (scope unspecified,
+  taxonomy in provenance), IFRS operating-classified total,
+  `PaymentsOfOrdinaryDividends`, common/preferred/minority
+  portions (summed common+preferred+minority, then
+  common+preferred, else portion scope), `DividendsCash`
+  declared-including-unpaid last. Also net-income diluted
+  available-to-common, cash incl. discontinued / due-from-banks,
+  debt-and-capital-lease / IFRS borrowings, other capex aliases.
+- **Peers (§8):** `sic_index(cik, symbol, sic, sic_description,
+  name, source, retrieved_at)` lightweight index; bulk-zip and
+  `--fast` rate-limited (<=10/s aggregate) resumable ingest;
+  `find_same_sic_peers` index-first, stored fallback; bundle
+  `candidate_source` / `sic_index_*` universe counts additive.
+- **Corporate actions:** `empty_reason`,
+  `action_type_completeness` (splits/dividends separately),
+  `collected_partitions`, `gap_reasons`; collected-empty
+  complete (`no_actions_reported_by_source`), not-collected
+  incomplete with reason, endpoint 200 `data=[]` when collected.
+- **Reject records:** exact `reject_records`
+  `[{source, record, field, reason}]` on every reject surface
+  incl. collector CLI output; `reject_reasons` /
+  `reject_reason_counts` counted from records; legacy
+  `reject_reason_records` consistent; `reject_record_schema` /
+  `reject_fields_schema` on `GET /v1/status`; safe truncated
+  locators, unsafe values null, truncation stated when capped.

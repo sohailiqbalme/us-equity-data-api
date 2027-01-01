@@ -257,6 +257,23 @@ def parse(symbol, data):
     return rows, rejected
 
 
+def reject_fields(rejected):
+    """Exact reject fields for parse() rejected [(day, reason)].
+
+    Source is the provider, record is the safe day locator,
+    field is null (the invalid OHLCV field is not singled out);
+    counts exact, list capped with truncation stated by
+    sec.reject_reason_fields when applicable.
+    """
+    from us_equity_data_api.collectors.sec import reject_reason_fields
+
+    return reject_reason_fields(
+        [{"record": day, "reason": reason}
+         for day, reason in rejected or []],
+        source=PROVIDER,
+    )
+
+
 def collect(symbols, store=put, fetch_fn=None, sleep=time.sleep, env=None,
             outputsize=MAX_OUTPUTSIZE, start=None, end=None):
     """Collect daily bars for symbols into the market partition store.
@@ -309,6 +326,13 @@ def collect(symbols, store=put, fetch_fn=None, sleep=time.sleep, env=None,
             raise ValueError("twelvedata response size out of bounds")
         rows, rejected = parse(symbol, json.loads(bytes(raw)))
         store(PROVIDER, "prices", symbol, url, bytes(raw), rows, rejected)
+        if rejected:
+            # Exact reject records at the source (JSON dict line).
+            print(json.dumps({
+                "provider": PROVIDER, "kind": "prices",
+                "partition": symbol, "rows": len(rows),
+                "rejected": len(rejected), **reject_fields(rejected),
+            }), flush=True)
         stored.append((symbol, len(rows), len(rejected)))
     return stored
 

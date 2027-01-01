@@ -6,7 +6,7 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 1.3.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
+- Version: 1.4.0 (single source: `src/us_equity_data_api/version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
 - Scope: academic use by default (`usage_scope=academic`;
@@ -354,7 +354,7 @@ adds it, the two workflow-content tests skip with that reason (so the
 pushed-repo suite stays green); when the file is present they assert
 its content as before.
 
-Accuracy status (1.3.0): **no live result published; live accuracy
+Accuracy status (1.4.0): **no live result published; live accuracy
 checking is out of scope for this academic release.** The cross-check
 tool (`python -m us_equity_data_api.accuracy`) works offline against an independent
 reference file and writes a JSON/Markdown error report; its offline
@@ -463,7 +463,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (1.3.0)
+## Contract notes (1.4.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
@@ -567,3 +567,33 @@ its output must not be presented as an official market record.
   Q4/YTD never mistaken for the annual period), unit-kind
   discipline, summed aliases only within one filing/period/unit,
   ambiguous totals fail closed, slot provenance preserved.
+- Statements (1.4.0): `InterestExpenseNonoperating` /
+  `InterestExpenseOperating` (portions, scope-labelled; summed
+  only same filing/period/unit) and dividend aliases
+  (`DividendsPaid`, `CashDividendsPaid`, IFRS `DividendsPaid`,
+  `PaymentsOfOrdinaryDividends`, common/preferred/minority
+  portions summed or scope-labelled, `DividendsCash` declared
+  last) added generically; portions never pose as totals,
+  ambiguous totals fail closed.
+- Peers (1.4.0): lightweight `sic_index` (cik/symbol/sic/name)
+  widening via SEC submissions bulk zip
+  (`collect --source peers --bulk-zip PATH`, local file, no
+  contact email needed; `--download-bulk-zip` fetches it) or
+  `--fast` parallel per-CIK ingest (bounded workers, shared
+  rate limiter default 8/s, hard max 10/s aggregate, resumable,
+  fresh rows skipped). Bundle peers read the SIC index first,
+  stored submissions as fallback; `--lookup-cik/--lookup-symbol`
+  read-only. No full submissions stored by the new paths.
+- Corporate actions (1.4.0): empty from a collected,
+  certified-complete source is complete with
+  `empty_reason="no_actions_reported_by_source"` (per-type
+  `action_type_completeness`); not collected stays incomplete
+  with reason; splits-only/dividends-only marks the other type
+  not collected. Bundle and endpoints agree.
+- Reject records (1.4.0, contract item 3): every reject surface
+  carries exact `reject_records`
+  (`[{source, record, field, reason}]`, safe truncated locators,
+  unsafe values null) with `reject_reasons` /
+  `reject_reason_counts` counted from the records; legacy
+  `reject_reason_records` retained consistent. Schema on
+  `GET /v1/status` as `reject_record_schema`.

@@ -309,10 +309,18 @@ def investigate(day):
         "missing_reason": summary.get("missing_reason")
         or ("no_price_observed_for_session" if details else None),
         "rejected": summary.get("rejected", 0),
+        "reject_records": summary.get("reject_records", []),
         "reject_reasons": summary.get("reject_reasons", []),
         "reject_reason_counts": summary.get(
             "reject_reason_counts", {}
         ),
+        "reject_reason_records": summary.get(
+            "reject_reason_records", []
+        ),
+        **({
+            "reject_records_truncated": True,
+            "reject_records_total": summary["reject_records_total"],
+        } if summary.get("reject_records_truncated") else {}),
         "completeness_layers": summary.get("completeness_layers"),
         "incomplete_partitions": summary.get("incomplete_partitions", 0),
         "incomplete_partition_details": summary.get(

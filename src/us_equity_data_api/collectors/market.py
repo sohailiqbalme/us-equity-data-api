@@ -23,6 +23,7 @@ from us_equity_data_api.collectors.sec import (
     connect,
     load_env,
     migrate_columns,
+    normalize_reject_record,
     reject_reason_fields,
     retry_on_lock,
 )
@@ -942,7 +943,11 @@ def put(
 
     complete=None means complete unless rows were rejected. Replacing
     a partition observed in the future (clock skew / replayed stale
-    writer) is rejected unless ALLOW_ROLLBACK=yes.
+    writer) is rejected unless ALLOW_ROLLBACK=yes. ``rejected``
+    items are (locator, reason), (locator, field, reason), exact
+    {source, record, field, reason} dicts, or bare reasons; they
+    are stored and returned as exact reject_records with
+    source=provider and a safe truncated locator.
     """
     _validate_provider_url(provider, url)
     if isinstance(raw, (bytearray, memoryview)):
@@ -956,7 +961,40 @@ def put(
     ):
         raise ValueError("invalid source_revision")
     rows = list(rows)
-    rejected = list(rejected)
+    rejected_items = []
+    for item in rejected or ():
+        if isinstance(item, dict):
+            # This partition's provider is the origin, whatever
+            # the item claims; a stated count expands honestly.
+            item = {
+                k: v for k, v in item.items()
+                if k not in ("source", "provider", "dataset",
+                             "source_url")
+            }
+            count = item.pop("count", 1)
+            if isinstance(count, bool) or not isinstance(count, int) \
+                    or count < 0 or count > 1_000_000:
+                raise ValueError("invalid rejected count")
+            rejected_items.extend(
+                normalize_reject_record(item, provider)
+                for _ in range(count)
+            )
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            locator, reason = item
+            rejected_items.append(normalize_reject_record(
+                {"record": locator, "reason": reason}, provider
+            ))
+        elif isinstance(item, (list, tuple)) and len(item) == 3:
+            locator, field, reason = item
+            rejected_items.append(normalize_reject_record(
+                {"record": locator, "field": field, "reason": reason},
+                provider,
+            ))
+        else:
+            rejected_items.append(
+                normalize_reject_record(item, provider)
+            )
+    rejected = rejected_items
     is_complete = complete is not False and not rejected
     stamp_dt = datetime.now(UTC)
     stamp = stamp_dt.isoformat()
@@ -1020,7 +1058,10 @@ def put(
             )
             db.executemany(
                 "INSERT INTO rejects(provider,kind,partition,day,reason) VALUES(?,?,?,?,?)",
-                ((*key, day, reason) for day, reason in rejected),
+                (
+                    (*key, item["record"], item["reason"])
+                    for item in rejected
+                ),
             )
             db.execute(
                 "DELETE FROM observations WHERE provider=? AND kind=? AND partition=?",
@@ -1073,9 +1114,11 @@ def put(
             db.rollback()
             raise
     print(provider, kind, partition, len(rows), flush=True)
-    # Ingest status surface: quarantined rows stated with
-    # consistent reject reasons/counts; complete only when no
-    # row was rejected and the partition was not downgraded.
+    # Ingest status surface: quarantined rows stated as exact
+    # reject_records (source=provider, safe locator) with
+    # consistent reasons/counts/legacy summary; complete only
+    # when no row was rejected and the partition was not
+    # downgraded.
     return {
         "provider": provider,
         "kind": kind,
@@ -1083,9 +1126,7 @@ def put(
         "rows": len(rows),
         "complete": bool(is_complete and not rejected),
         "rejected": len(rejected),
-        **reject_reason_fields(
-            [reason for _day, reason in rejected]
-        ),
+        **reject_reason_fields(rejected, source=provider),
     }
 
 
@@ -1893,6 +1934,16 @@ def archive(symbol, year=None, raw=None, store=put, listing=None):
                 rejected.append((day, "invalid or incomplete OHLCV"))
         if rejected:
             print("QUARANTINE", symbol, rejected, flush=True)
+            print(json.dumps({
+                "provider": "archive", "kind": "prices",
+                "partition": f"{symbol}-{year}",
+                "rejected": len(rejected),
+                **reject_reason_fields(
+                    [{"record": day, "reason": reason}
+                     for day, reason in rejected],
+                    source="archive",
+                ),
+            }), flush=True)
         if (
             not rows
             or len({r["date"] for r in rows}) != len(rows)

@@ -124,19 +124,26 @@ def _completeness(db, names, tables):
             ):
                 verified[row[:3]] = row[3:]
     rejected_counts = {}
-    reject_reasons = {}
+    reject_items = {}
     if "rejects" in tables:
         columns = {
             r[1] for r in db.execute("PRAGMA table_info(rejects)")
         }
         reason_expr = "reason" if "reason" in columns else "NULL"
-        for provider, kind, partition, reason, count in db.execute(
-            f"SELECT provider,kind,partition,{reason_expr},count(*) "
-            f"FROM rejects GROUP BY provider,kind,partition,{reason_expr}"
+        day_expr = "day" if "day" in columns else "NULL"
+        # Per-row locators (day is a date, or row:<locator> for
+        # snapshot quarantine) so exact reject_records carry the
+        # known record, in deterministic order.
+        for provider, kind, partition, day, reason in db.execute(
+            f"SELECT provider,kind,partition,{day_expr},{reason_expr} "
+            "FROM rejects ORDER BY provider,kind,partition,"
+            f"{day_expr},{reason_expr}"
         ):
             key = (provider, kind, partition)
-            rejected_counts[key] = rejected_counts.get(key, 0) + count
-            reject_reasons.setdefault(key, []).extend([reason] * count)
+            rejected_counts[key] = rejected_counts.get(key, 0) + 1
+            reject_items.setdefault(key, []).append(
+                {"record": day, "reason": reason}
+            )
     details = []
     for provider, kind, partition, digest, _raw in batches:
         key = (provider, kind, partition)
@@ -155,7 +162,7 @@ def _completeness(db, names, tables):
         else:
             continue
         fields = reject_reason_fields(
-            reject_reasons.get(key, []), rejected
+            reject_items.get(key, []), rejected, source=provider
         )
         details.append(
             {
@@ -403,16 +410,17 @@ def audit(day, provider, include_sources=False):
             incomplete == 0 and summary["missing_reason"] is None
         )
         # Reject evidence aggregated over incomplete partitions;
-        # counts sum to the rejected total by construction.
+        # exact records keep each partition's provider as source
+        # and its known locator, counts sum to the rejected
+        # total by construction.
         summary["rejected"] = sum(
             item["rejected"] for item in incomplete_details
         )
-        summary.update(
-            merge_reject_reason_counts(
-                item["reject_reason_counts"]
-                for item in incomplete_details
-            )
+        reject_fields = merge_reject_reason_counts(
+            incomplete_details,
+            source=provider if provider != "combined" else None,
         )
+        summary.update(reject_fields)
         # Two-layer completeness: partition certification and
         # session coverage are separate layers; overall complete
         # requires both (an empty session fails layer 2 even
@@ -423,10 +431,7 @@ def audit(day, provider, include_sources=False):
                 "partitions_checked": partitions_checked,
                 "incomplete_partitions": incomplete,
                 "rejected": summary["rejected"],
-                "reject_reasons": summary["reject_reasons"],
-                "reject_reason_counts": summary[
-                    "reject_reason_counts"
-                ],
+                **reject_fields,
             },
             "session_coverage": {
                 "complete": summary["missing_reason"] is None,
@@ -529,10 +534,18 @@ def coverage_report(day, provider="combined", env=None):
         "complete": summary["complete"],
         "missing_reason": summary.get("missing_reason"),
         "rejected": summary.get("rejected", 0),
+        "reject_records": summary.get("reject_records", []),
         "reject_reasons": summary.get("reject_reasons", []),
         "reject_reason_counts": summary.get(
             "reject_reason_counts", {}
         ),
+        "reject_reason_records": summary.get(
+            "reject_reason_records", []
+        ),
+        **({
+            "reject_records_truncated": True,
+            "reject_records_total": summary["reject_records_total"],
+        } if summary.get("reject_records_truncated") else {}),
         "completeness_layers": summary.get("completeness_layers"),
         "live_collect": {
             "attempted": False,

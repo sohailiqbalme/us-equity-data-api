@@ -161,39 +161,91 @@ def record_source_unavailable(kind, key, reason, attempted=None):
     return source_unavailable_record(kind, key, code, recorded_at=stamp)
 
 
-# Standardized reject-reason record schema (every surface that
-# reports rejected/quarantined records):
-#   reject_reasons:        sorted list of reason codes (legacy)
-#   reject_reason_counts:  {code: count} (legacy)
-#   reject_reason_records: [{"code": str, "count": int,
-#                            "example": str (optional),
-#                            "field": str (optional)}, ...]
-# Records are sorted by code, one per code, counts identical to
-# reject_reason_counts. ``example`` is a short safe locator (e.g.
-# "row:3", a symbol, a date) -- never a raw payload, URL, credential
-# or free-text upstream message; unsafe examples/fields are dropped,
-# not echoed. ``field`` names the rejected field when known.
+# Standardized reject records (every surface that reports
+# rejected/quarantined records), emitted at the source so direct
+# collector dicts already match the API/CLI-normalized shape:
+#   reject_records:        [{"source": str|None,
+#                            "record": str|None,
+#                            "field": str|None,
+#                            "reason": str}, ...]  (exact shape,
+#                            one per reject; capped, see below)
+#   reject_reasons:        sorted unique reasons of the records
+#   reject_reason_counts:  {reason: count} counted from the records
+#   reject_reason_records: legacy aggregated summary, one
+#                          {"code", "count", "example"?, "field"?}
+#                          per reason, kept for back-compat.
+# ``source`` is the originating provider/dataset identity (null
+# when unstated, never invented; a URL contributes its hostname
+# only). ``record`` is a short safe locator (e.g. "row:3", a
+# symbol, a date) truncated to 80 chars -- never a raw payload,
+# URL with query, credential or free-text upstream message; an
+# unsafe locator/field becomes null, it is not truncated into a
+# leak. ``field`` names the rejected field when known (<=64).
+# When only aggregated evidence survives (counts, or one capped
+# example per reason), records expand to the stated count: the
+# first record per reason carries the known example/field, the
+# rest carry record=null/field=null rather than invented
+# locators. A rejected total above the recorded reasons adds
+# "reason_not_recorded" records so counts sum to the total.
+# Expansion is capped at MAX_REJECT_RECORDS; then
+# reject_records_truncated=true and reject_records_total state
+# the exact total (counts/reasons/legacy summary stay exact).
+# This mirrors api.provenance's normalize helpers; it cannot
+# import them (provenance imports this module), so the two
+# implementations are kept semantically identical.
+REJECT_RECORD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["source", "record", "field", "reason"],
+    "properties": {
+        "source": {
+            "type": ["string", "null"], "maxLength": 80,
+            "description": "provider/dataset identity, null if unstated",
+        },
+        "record": {
+            "type": ["string", "null"], "maxLength": 80,
+            "description": "safe locator/excerpt only, null if unknown",
+        },
+        "field": {
+            "type": ["string", "null"], "maxLength": 64,
+            "description": "rejected field name, null if unknown",
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 128},
+    },
+}
+
 REJECT_REASON_RECORD_SCHEMA = {
-    "reject_reasons": "sorted list of reason codes",
-    "reject_reason_counts": "{code: count}",
+    "reject_records": [REJECT_RECORD_SCHEMA],
+    "reject_reasons": "sorted unique reasons of reject_records",
+    "reject_reason_counts": "{reason: count} counted from reject_records",
     "reject_reason_records": [
         {"code": "str", "count": "int",
          "example": "str, optional safe locator only",
          "field": "str, optional rejected field name"}
     ],
+    "reject_records_truncated": (
+        "true only when reject_records is capped; "
+        "reject_records_total then states the exact total and "
+        "reject_reason_counts stays exact"
+    ),
+    "reject_records_total": (
+        "exact reject total, present only when "
+        "reject_records_truncated is true"
+    ),
 }
 
-_SAFE_EXAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-:/]{0,79}$")
-_SAFE_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
+MAX_REJECT_RECORDS = 100_000
+_SAFE_EXAMPLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-:/]*$")
+_SAFE_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]*$")
 _UNSAFE_CODE_MARKERS = (
     "@", "=", "bearer", "token", "password", "secret", "api_key",
-    "apikey", "authorization",
+    "apikey", "authorization", "credential", "private_key",
 )
 
 
 def _safe_reject_code(reason):
     text = str(reason).strip() if reason is not None else ""
-    if not text:
+    if not text or len(text) > 128:
         return "reason_not_recorded"
     lowered = text.lower()
     if any(marker in lowered for marker in _UNSAFE_CODE_MARKERS):
@@ -203,25 +255,42 @@ def _safe_reject_code(reason):
     # Legacy reason codes are preserved verbatim (some are short
     # phrases, e.g. "duplicate day"); only over-long free text --
     # which could be an upstream message -- is not echoed.
-    if len(text) > 128:
-        return "reason_not_recorded"
     return text
 
 
-def _safe_reject_example(value):
-    if isinstance(value, (int,)) and not isinstance(value, bool):
+def _safe_reject_token(value, max_length):
+    """Safe locator/source token, truncated; unsafe -> None."""
+    if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
     if not isinstance(value, str):
         return None
     text = value.strip()
-    return text if _SAFE_EXAMPLE_RE.fullmatch(text) else None
+    if not text or not _SAFE_EXAMPLE_RE.fullmatch(text):
+        return None
+    lowered = text.lower()
+    if any(marker in lowered for marker in _UNSAFE_CODE_MARKERS):
+        return None
+    return text[:max_length]
+
+
+def _safe_reject_example(value):
+    return _safe_reject_token(value, 80)
 
 
 def _safe_reject_field(value):
     if not isinstance(value, str):
         return None
     text = value.strip()
-    return text if _SAFE_FIELD_RE.fullmatch(text) else None
+    if not text or not _SAFE_FIELD_RE.fullmatch(text):
+        return None
+    return text[:64]
+
+
+def _safe_reject_source(value):
+    """Source identity token; a URL contributes its hostname only."""
+    if isinstance(value, str) and "://" in value:
+        value = urlsplit(value).hostname or None
+    return _safe_reject_token(value, 80)
 
 
 def _reject_count(value, default=1):
@@ -234,178 +303,347 @@ def _reject_count(value, default=1):
     return count if count > 0 else 0
 
 
-def _absorb_reject(acc, code, count, example=None, field=None):
-    count = _reject_count(count, default=0)
-    if not count:
-        return
-    code = _safe_reject_code(code)
-    entry = acc.setdefault(code, {"count": 0})
-    entry["count"] += count
-    # One capped example/field per code: first safe one wins, so
-    # merges stay deterministic and bounded.
-    if "example" not in entry:
-        safe = _safe_reject_example(example)
-        if safe is not None:
-            entry["example"] = safe
-    if "field" not in entry:
-        safe = _safe_reject_field(field)
-        if safe is not None:
-            entry["field"] = safe
+def normalize_reject_record(item, source=None):
+    """One legacy reject item -> exactly {source, record, field, reason}.
 
-
-def _absorb_reject_item(acc, item, count_hint=None):
-    """Absorb one reason: string, record dict, or (code, count)."""
+    Accepts a reason string, a dict in any legacy shape
+    (exact record, {"code", "count", "example", "field"},
+    {"reason", ...}), or a tuple/list: (source, record, field,
+    reason), (record, field, reason), (reason, count) or
+    (record, reason) where record is an int/date/row locator.
+    ``source`` is the surface's stated origin, used only when
+    the item states none.
+    """
+    src = record = field = reason = None
     if isinstance(item, dict):
-        code = item.get("code", item.get("reason"))
-        _absorb_reject(
-            acc, code,
-            item.get("count", count_hint if count_hint is not None else 1),
-            example=item.get("example"),
-            field=item.get("field"),
+        reason = item.get("reason", item.get("code"))
+        record = item.get("record", item.get("example"))
+        if record is None:
+            record = item.get("locator", item.get("day"))
+        if record is None and isinstance(item.get("row"), int):
+            record = f"row:{item['row']}"
+        field = item.get("field")
+        src = item.get("source", item.get("provider"))
+        if src is None:
+            src = item.get("dataset", item.get("source_url"))
+    elif isinstance(item, (list, tuple)):
+        values = list(item)
+        if len(values) >= 4:
+            src, record, field, reason = values[:4]
+        elif len(values) == 3:
+            record, field, reason = values
+        elif len(values) == 2:
+            first, second = values
+            if isinstance(second, int) and not isinstance(second, bool):
+                reason = first  # legacy (reason, count)
+            elif isinstance(first, int) and not isinstance(first, bool):
+                record, reason = f"row:{first}", second
+            elif isinstance(first, str) and (
+                re.fullmatch(r"\d{4}-\d{2}-\d{2}", first)
+                or first.startswith("row:")
+            ):
+                record, reason = first, second
+            else:
+                reason, field = first, second
+        elif len(values) == 1:
+            reason = values[0]
+    elif item is not None:
+        reason = item
+    return {
+        "source": _safe_reject_source(src)
+        or _safe_reject_source(source),
+        "record": _safe_reject_token(record, 80),
+        "field": _safe_reject_field(field),
+        "reason": _safe_reject_code(reason),
+    }
+
+
+def _reject_groups(items, source_hint):
+    """Legacy items -> [(exact record template, count), ...]."""
+    groups = []
+    if isinstance(items, dict):
+        # {reason: count} or {reason: {count, example, field}} map.
+        for code in sorted(items, key=str):
+            value = items[code]
+            if isinstance(value, dict):
+                template = normalize_reject_record(
+                    {"reason": code, **value}, source_hint
+                )
+                count = _reject_count(value.get("count", 1), default=0)
+            else:
+                template = normalize_reject_record(code, source_hint)
+                count = _reject_count(value, default=0)
+            if count:
+                groups.append((template, count))
+        return groups
+    for item in items or []:
+        count = 1
+        if isinstance(item, dict) and "count" in item:
+            count = _reject_count(item.get("count"), default=0)
+        elif (
+            isinstance(item, (list, tuple)) and len(item) == 2
+            and isinstance(item[1], int)
+            and not isinstance(item[1], bool)
+        ):
+            count = _reject_count(item[1], default=0)
+        if count:
+            groups.append(
+                (normalize_reject_record(item, source_hint), count)
+            )
+    return groups
+
+
+def _reject_fields_from_groups(groups, rejected=None, source_hint=None):
+    counts = {}
+    legacy = {}
+    for template, count in groups:
+        reason = template["reason"]
+        counts[reason] = counts.get(reason, 0) + count
+        entry = legacy.setdefault(reason, {"count": 0})
+        entry["count"] += count
+        if "example" not in entry and template["record"] is not None:
+            entry["example"] = template["record"]
+        if "field" not in entry and template["field"] is not None:
+            entry["field"] = template["field"]
+    recorded = sum(counts.values())
+    remainder = 0
+    if rejected is not None:
+        remainder = max(_reject_count(rejected, default=0) - recorded, 0)
+    if remainder:
+        reason = "reason_not_recorded"
+        counts[reason] = counts.get(reason, 0) + remainder
+        entry = legacy.setdefault(reason, {"count": 0})
+        entry["count"] += remainder
+        groups = groups + [(
+            {
+                "source": _safe_reject_source(source_hint),
+                "record": None, "field": None, "reason": reason,
+            },
+            remainder,
+        )]
+    total = recorded + remainder
+    records = []
+    for template, count in groups:
+        if len(records) >= MAX_REJECT_RECORDS:
+            break
+        records.append(dict(template))
+        # Aggregated evidence knows one locator/field at most; the
+        # rest are stated as unknown, never copied locators.
+        unknown = {**template, "record": None, "field": None}
+        records.extend(
+            dict(unknown)
+            for _ in range(
+                min(count - 1, MAX_REJECT_RECORDS - len(records))
+            )
         )
-    elif isinstance(item, (list, tuple)) and len(item) == 2:
-        _absorb_reject(acc, item[0], item[1])
-    else:
-        _absorb_reject(
-            acc, item, count_hint if count_hint is not None else 1
-        )
+    fields = {
+        "reject_records": records,
+        "reject_reasons": sorted(counts),
+        "reject_reason_counts": {
+            code: counts[code] for code in sorted(counts)
+        },
+        "reject_reason_records": [
+            {"code": code, **legacy[code]} for code in sorted(legacy)
+        ],
+    }
+    if total > len(records):
+        fields["reject_records_truncated"] = True
+        fields["reject_records_total"] = total
+    return fields
 
 
-def reject_reason_fields(reasons, rejected=None):
-    """Agreed reject fields: reasons + counts + records.
+def empty_reject_fields():
+    return _reject_fields_from_groups([])
 
-    ``reasons`` may be an iterable of per-record reason strings,
-    an iterable of record dicts ``{code|reason, count?, example?,
-    field?}``, or a ``{reason: count}`` / ``{reason: record}``
-    mapping. ``rejected`` is the surface's total rejected count
+
+def reject_reason_fields(reasons, rejected=None, source=None):
+    """Agreed reject fields: exact records + reasons/counts/legacy.
+
+    ``reasons`` may be an iterable of per-record items (reason
+    strings, exact/legacy record dicts, tuples -- see
+    normalize_reject_record) or a ``{reason: count}`` /
+    ``{reason: record}`` mapping. ``source`` is the originating
+    provider/dataset identity stamped on records that state
+    none. ``rejected`` is the surface's total rejected count
     when it may exceed the recorded reasons (a legacy
     verified_batches count with no rejects-table rows): the
     unrecorded remainder is counted honestly as
     ``reason_not_recorded`` so ``sum(counts.values())`` always
-    equals ``max(rejected, recorded)``, the reasons list is
-    exactly the counts' keys, and records carry the same
-    code/count pairs (schema: REJECT_REASON_RECORD_SCHEMA).
+    equals ``max(rejected, recorded)`` (schema:
+    REJECT_REASON_RECORD_SCHEMA).
     """
-    acc = {}
-    if isinstance(reasons, dict):
-        for code, value in reasons.items():
-            if isinstance(value, dict):
-                _absorb_reject(
-                    acc, code, value.get("count", 1),
-                    example=value.get("example"),
-                    field=value.get("field"),
-                )
-            else:
-                _absorb_reject(acc, code, value)
-    else:
-        for item in reasons or []:
-            _absorb_reject_item(acc, item)
-    recorded = sum(entry["count"] for entry in acc.values())
-    if rejected is not None:
-        total = _reject_count(rejected, default=0)
-        if total > recorded:
-            _absorb_reject(
-                acc, "reason_not_recorded", total - recorded
-            )
-    counts = {
-        code: acc[code]["count"] for code in sorted(acc)
-    }
-    records = []
-    for code in sorted(acc):
-        record = {"code": code, "count": acc[code]["count"]}
-        if "example" in acc[code]:
-            record["example"] = acc[code]["example"]
-        if "field" in acc[code]:
-            record["field"] = acc[code]["field"]
-        records.append(record)
-    return {
-        "reject_reasons": sorted(counts),
-        "reject_reason_counts": counts,
-        "reject_reason_records": records,
-    }
+    return _reject_fields_from_groups(
+        _reject_groups(reasons, source), rejected, source
+    )
 
 
-def normalize_reject_fields(source, rejected=None):
-    """Standard triple from any surface dict carrying reject fields.
+def _reject_source_hint(surface, hint=None):
+    if hint is not None:
+        return hint
+    if not isinstance(surface, dict):
+        return None
+    provider = surface.get("provider")
+    if provider == "sec" and surface.get("kind"):
+        return surface["kind"]  # snapshot quarantine: dataset identity
+    if surface.get("dataset"):
+        return surface["dataset"]
+    if provider and provider != "combined":
+        return provider
+    return surface.get("source") or surface.get("source_url")
 
-    Accepts a dict with any of reject_reason_records /
-    reject_reason_counts / reject_reasons (older surfaces carry
-    only the legacy pair); counts are authoritative for totals,
-    records contribute their capped example/field. Always returns
-    all three fields, mutually consistent.
+
+def normalize_reject_fields(surface, rejected=None, source=None):
+    """Standard fields from any surface dict carrying reject fields.
+
+    Accepts a dict with any of reject_records / rejects /
+    quarantine / reject_reason_records / reject_reason_counts /
+    reject_reasons / rejected (older surfaces carry only the
+    legacy pair); stated counts supplement exact records,
+    otherwise counts are authoritative and the aggregated
+    example/field seeds the first record per reason.
+    Per-partition exact records nested in incomplete-partition
+    lists are adopted when they account for the surface counts,
+    so a merged surface keeps each record's own source.
+    ``source`` overrides the origin derived from the surface.
+    Always returns all fields, mutually consistent.
     """
-    if not isinstance(source, dict):
-        return reject_reason_fields([], rejected)
+    hint = _reject_source_hint(surface, source)
+    if not isinstance(surface, dict):
+        return reject_reason_fields([], rejected, source=hint)
     if rejected is None:
-        rejected = source.get("rejected")
-    counts = source.get("reject_reason_counts")
-    records = source.get("reject_reason_records")
+        rejected = surface.get("rejected")
+    counts = surface.get("reject_reason_counts")
+
+    def supplemented(items):
+        groups = _reject_groups(items, hint)
+        if isinstance(counts, dict) and counts:
+            have = {}
+            for template, count in groups:
+                have[template["reason"]] = (
+                    have.get(template["reason"], 0) + count
+                )
+            for code in sorted(counts, key=str):
+                reason = _safe_reject_code(code)
+                extra = _reject_count(counts[code], default=0) - have.get(
+                    reason, 0
+                )
+                if extra > 0:
+                    groups.append((
+                        normalize_reject_record(code, hint), extra
+                    ))
+        return _reject_fields_from_groups(groups, rejected, hint)
+
+    exact = surface.get("reject_records")
+    if isinstance(exact, list) and exact:
+        return supplemented(exact)
+    for key in ("rejects", "quarantine", "rejected_records"):
+        legacy_list = surface.get(key)
+        if isinstance(legacy_list, list) and legacy_list:
+            return supplemented(legacy_list)
+    aggregated = surface.get("reject_reason_records")
     if isinstance(counts, dict) and counts:
-        by_code = {}
-        if isinstance(records, list):
-            for record in records:
-                if isinstance(record, dict):
-                    by_code.setdefault(
+        # Adopt nested per-partition records when they exactly
+        # account for the stated counts (merged surfaces).
+        for key in ("incomplete_partition_details",
+                    "incomplete_partitions"):
+            nested = surface.get(key)
+            if not isinstance(nested, list) or not nested:
+                continue
+            merged = merge_reject_reason_counts(
+                [item for item in nested if isinstance(item, dict)]
+            )
+            if merged["reject_reason_counts"] == {
+                _safe_reject_code(code): _reject_count(n, default=0)
+                for code, n in counts.items()
+                if _reject_count(n, default=0)
+            } and merged["reject_records"]:
+                return _reject_fields_from_groups(
+                    _reject_groups(merged["reject_records"], hint),
+                    rejected, hint,
+                )
+        examples = {}
+        if isinstance(aggregated, list):
+            for item in aggregated:
+                if isinstance(item, dict):
+                    examples.setdefault(
                         _safe_reject_code(
-                            record.get("code", record.get("reason"))
+                            item.get("code", item.get("reason"))
                         ),
-                        record,
+                        item,
                     )
-        merged = []
-        for code, count in counts.items():
-            record = by_code.get(_safe_reject_code(code), {})
-            merged.append({
-                "code": code, "count": count,
-                "example": record.get("example"),
-                "field": record.get("field"),
+        items = []
+        for code in sorted(counts, key=str):
+            example = examples.get(_safe_reject_code(code), {})
+            items.append({
+                "reason": code, "count": counts[code],
+                "example": example.get(
+                    "example", example.get("record")
+                ),
+                "field": example.get("field"),
+                "source": example.get("source"),
             })
-        return reject_reason_fields(merged, rejected)
-    if isinstance(records, list) and records:
-        return reject_reason_fields(records, rejected)
-    reasons = source.get("reject_reasons")
+        return _reject_fields_from_groups(
+            _reject_groups(items, hint), rejected, hint
+        )
+    if isinstance(aggregated, list) and aggregated:
+        return _reject_fields_from_groups(
+            _reject_groups(aggregated, hint), rejected, hint
+        )
+    reasons = surface.get("reject_reasons")
     if isinstance(reasons, list) and reasons:
-        return reject_reason_fields(reasons, rejected)
-    return reject_reason_fields([], rejected)
+        return _reject_fields_from_groups(
+            _reject_groups(reasons, hint), rejected, hint
+        )
+    return _reject_fields_from_groups([], rejected, hint)
 
 
-def merge_reject_reason_counts(count_maps):
+def merge_reject_reason_counts(count_maps, source=None, rejected=None):
     """Aggregate reject evidence into the standard fields.
 
-    Each item may be a {code: count} map, a records list, or a
-    surface dict carrying reject_reason_counts/records; counts
-    add up and the first safe example/field per code is kept
-    (capped at one each), so merging never loses the record
-    shape or grows unbounded examples.
+    Each item may be a {code: count} map, a records list, a
+    single exact/legacy record dict, or a surface dict carrying
+    reject_records/reject_reason_counts/records; per-record
+    sources/locators are preserved, counts add up exactly, and
+    the legacy summary keeps the first safe example/field per
+    code. ``source`` is the fallback origin for items stating
+    none. A truncated surface contributes its full counts via
+    the legacy summary (its exact records were capped).
     """
     if isinstance(count_maps, dict):
         count_maps = [count_maps]
-    acc = {}
+    groups = []
     for item in count_maps or []:
-        if isinstance(item, dict) and (
-            "reject_reason_counts" in item
-            or "reject_reason_records" in item
-            or "reject_reasons" in item
+        if isinstance(item, dict) and any(
+            key in item for key in (
+                "reject_records", "rejects", "quarantine",
+                "reject_reason_records", "reject_reason_counts",
+                "reject_reasons", "rejected",
+            )
         ):
-            fields = normalize_reject_fields(item)
-            for record in fields["reject_reason_records"]:
-                _absorb_reject_item(acc, record)
-        elif isinstance(item, (list, tuple)):
-            for record in item:
-                _absorb_reject_item(acc, record)
+            fields = normalize_reject_fields(item, source=source)
+            if fields.get("reject_records_truncated"):
+                groups.extend(_reject_groups(
+                    fields["reject_reason_records"], source
+                ))
+            else:
+                groups.extend(_reject_groups(
+                    fields["reject_records"], source
+                ))
+        elif isinstance(item, dict) and (
+            "reason" in item or "code" in item
+        ) and set(item) <= {
+            "source", "record", "field", "reason", "code",
+            "count", "example", "locator", "day", "row",
+            "provider", "dataset", "source_url",
+        }:
+            groups.extend(_reject_groups([item], source))
         elif isinstance(item, dict):
-            for code, value in item.items():
-                if isinstance(value, dict):
-                    _absorb_reject(
-                        acc, code, value.get("count", 1),
-                        example=value.get("example"),
-                        field=value.get("field"),
-                    )
-                else:
-                    _absorb_reject(acc, code, value)
-    merged = [
-        {"code": code, **acc[code]} for code in sorted(acc)
-    ]
-    return reject_reason_fields(merged)
+            groups.extend(_reject_groups(item, source))
+        elif isinstance(item, (list, tuple)):
+            groups.extend(_reject_groups(item, source))
+        elif item is not None:
+            groups.extend(_reject_groups([item], source))
+    return _reject_fields_from_groups(groups, rejected, source)
 
 
 DIRECTORY = "https://www.sec.gov/files/company_tickers_exchange.json"
@@ -421,6 +659,18 @@ NORMALIZER = "us-data/0.9.0"
 LEGACY_NORMALIZER = "us-data/legacy"
 
 MAX_RAW_BYTES = 64 * 1024 * 1024
+# The one scoped exception to the 64 MiB download cap: the exact
+# SEC bulk submissions archive (the real file exceeds 64 MiB).
+# Only this exact https host+path (no query/fragment/credentials,
+# default port) gets the larger cap; every other URL -- including
+# other sec.gov paths and this path with a query string -- keeps
+# MAX_RAW_BYTES. The cap is a download bound only; snapshot
+# ingest still enforces MAX_RAW_BYTES on stored raw payloads.
+BULK_SUBMISSIONS_URL = (
+    "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/"
+    "submissions.zip"
+)
+BULK_SUBMISSIONS_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_JSON_DEPTH = 100
 
 # Dataset -> allowed source hosts (exact host or any subdomain of it).
@@ -1005,21 +1255,21 @@ def parse_with_quarantine(kind, key, raw):
     }:
         from us_equity_data_api.collectors.sources import (
             parse_extra_quarantine,
+            quarantine_reject_fields,
         )
 
         data, quarantine = parse_extra_quarantine(kind, key, raw)
         if not data:
             if quarantine:
-                fields = reject_reason_fields(
-                    [{"code": reason, "example": f"row:{locator}"}
-                     for locator, reason in quarantine]
-                )
+                fields = quarantine_reject_fields(kind, quarantine)
                 raise ValueError(
                     f"empty dataset: all {len(quarantine)} records "
                     f"quarantined; reject_reasons="
                     f"{fields['reject_reasons']} "
                     f"reject_reason_counts="
-                    f"{fields['reject_reason_counts']}"
+                    f"{fields['reject_reason_counts']} "
+                    f"reject_records="
+                    f"{json.dumps(fields['reject_records'])}"
                 )
             raise ValueError("empty dataset")
         return data, quarantine
@@ -1197,10 +1447,11 @@ def save(kind, key, url, raw, retrieved_at=None, source_revision=None):
             db.rollback()
             raise
     if quarantine:
-        fields = reject_reason_fields(
-            [{"code": reason, "example": f"row:{locator}"}
-             for locator, reason in quarantine]
+        from us_equity_data_api.collectors.sources import (
+            quarantine_reject_fields,
         )
+
+        fields = quarantine_reject_fields(kind, quarantine)
         print(
             "QUARANTINE", kind, key, len(quarantine),
             fields["reject_reason_counts"],
@@ -1208,7 +1459,37 @@ def save(kind, key, url, raw, retrieved_at=None, source_revision=None):
             "records flagged incomplete",
             flush=True,
         )
+        # Exact reject records at the source (JSON dict line, so
+        # the collector-CLI boundary passes it through unchanged).
+        print(json.dumps({
+            "dataset": kind, "identity": key,
+            "rejected": len(quarantine), **fields,
+        }), flush=True)
     return data
+
+
+def _download_max_filesize(parts):
+    """Curl --max-filesize cap for a parsed download URL.
+
+    BULK_SUBMISSIONS_MAX_BYTES only for the exact bulk
+    submissions archive: https, host exactly www.sec.gov, path
+    exactly the bulkdata submissions.zip path, no query,
+    fragment, credentials or non-default port. Every other URL
+    keeps the 64 MiB MAX_RAW_BYTES cap.
+    """
+    if (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() == "www.sec.gov"
+        and parts.path
+        == "/Archives/edgar/daily-index/bulkdata/submissions.zip"
+        and not parts.query
+        and not parts.fragment
+        and not parts.username
+        and not parts.password
+        and parts.port in (None, 443)
+    ):
+        return BULK_SUBMISSIONS_MAX_BYTES
+    return MAX_RAW_BYTES
 
 
 def download(url):
@@ -1217,6 +1498,8 @@ def download(url):
     Proxy environment variables are honoured on purpose (corporate
     proxy users); the target host allowlist still applies, and TLS is
     verified end to end, so a proxy cannot silently substitute origin.
+    The size cap is 64 MiB except for the exact SEC bulk
+    submissions archive URL (see _download_max_filesize).
     """
     if not isinstance(url, str) or url.startswith("-"):
         raise ValueError("invalid download URL")
@@ -1252,7 +1535,7 @@ def download(url):
             "--max-time",
             "90",
             "--max-filesize",
-            "67108864",
+            str(_download_max_filesize(parts)),
             "--retry",
             "2",
             "--retry-delay",

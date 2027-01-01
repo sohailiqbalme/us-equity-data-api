@@ -52,6 +52,19 @@ carries no SIC still cannot be classified after ingest. The
 directory snapshot itself is not refreshed here -- run
 ``collect --source sec --directory`` first if it is missing or
 stale. Academic scope only, like the rest of this package.
+
+Fast paths (``sic_index.py``, re-exported here): when only the SIC
+classification is needed, ``--bulk-zip PATH`` streams a local SEC
+bulk ``submissions.zip`` into a lightweight ``sic_index`` table
+(cik/symbol/sic/sic_description/name/source/retrieved_at, no full
+documents stored), and ``--fast`` indexes stored submissions
+locally then fetches the remaining directory CIKs with bounded
+parallel workers behind one shared rate limiter (default
+8 requests/second aggregate, hard cap 10, SEC fair access),
+skipping CIKs already fresh in the index. ``--lookup-cik`` /
+``--lookup-symbol`` print same-SIC candidates from the index
+first, falling back to stored submissions. The default mode above
+(full submissions + archive pages, sequential) is unchanged.
 """
 
 import argparse
@@ -64,7 +77,20 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from us_equity_data_api.collectors import sec
+from datetime import UTC, datetime
+
+from us_equity_data_api.collectors import sec, sic_index
+from us_equity_data_api.collectors.sic_index import (
+    BULK_SUBMISSIONS_URL,
+    SharedRateLimiter,
+    collect_sic_index,
+    fetch_bulk_submissions_zip,
+    find_same_sic_peers,
+    index_from_stored_submissions,
+    ingest_bulk_submissions_zip,
+    select_sic_candidates,
+    sic_index_stats,
+)
 
 CANDIDATE_UNIVERSE_DEFINITION = (
     "directory CIKs with a stored submissions snapshot carrying "
@@ -79,8 +105,16 @@ DEFAULT_DELAY_SECONDS = 0.15
 MIN_DELAY_SECONDS = 0.1
 MAX_DELAY_SECONDS = 3600.0
 
+SIC_INDEX_UNIVERSE_DEFINITION = (
+    "directory CIKs with a fresh sic_index row carrying an SIC "
+    "code (from the SEC bulk submissions archive, stored "
+    "submissions, or a per-CIK submissions fetch; the directory "
+    "itself carries no SIC)"
+)
+
 __all__ = [
     "CANDIDATE_UNIVERSE_DEFINITION",
+    "SIC_INDEX_UNIVERSE_DEFINITION",
     "DEFAULT_DELAY_SECONDS",
     "MIN_DELAY_SECONDS",
     "PeersUniverseError",
@@ -89,6 +123,17 @@ __all__ = [
     "collect_peers_universe",
     "load_stored_state",
     "main",
+    # Fast SIC-index paths (sic_index.py, re-exported for wiring).
+    "BULK_SUBMISSIONS_URL",
+    "SharedRateLimiter",
+    "collect_sic_index",
+    "fetch_bulk_submissions_zip",
+    "find_same_sic_peers",
+    "index_from_stored_submissions",
+    "ingest_bulk_submissions_zip",
+    "select_sic_candidates",
+    "sic_index_stats",
+    "sic_index",
 ]
 
 
@@ -476,6 +521,27 @@ def _delay_arg(text):
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _workers_arg(text):
+    try:
+        return sic_index.validate_workers(int(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _rate_arg(text):
+    try:
+        return sic_index.validate_rate_per_second(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _max_age_arg(text):
+    try:
+        return sic_index.validate_max_age_days(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="us_equity_data_api collect --source peers",
@@ -517,14 +583,129 @@ def build_parser():
         help="include the full planned CIK list in the JSON summary "
              "(default: count plus a short preview)",
     )
+    parser.add_argument(
+        "--bulk-zip", metavar="PATH", default=None,
+        help="ingest a local SEC bulk submissions.zip into the "
+             "lightweight sic_index (no network, no "
+             "DATA_USER_AGENT needed; retrieved_at is the file "
+             "mtime). With --download-bulk-zip, PATH is where the "
+             "archive is downloaded to first",
+    )
+    parser.add_argument(
+        "--download-bulk-zip", action="store_true",
+        help="download the bulk archive to --bulk-zip PATH via "
+             "sec.download first (needs DATA_USER_AGENT; note the "
+             "64 MiB cap in sec.download, which the real archive "
+             "exceeds -- local-file ingest is the supported route)",
+    )
+    parser.add_argument(
+        "--bulk-url", metavar="URL", default=BULK_SUBMISSIONS_URL,
+        help="bulk archive URL for --download-bulk-zip (https on "
+             "sec.gov, ending /submissions.zip; default %(default)s)",
+    )
+    parser.add_argument(
+        "--only-directory", action="store_true",
+        help="with --bulk-zip, index only CIKs in the stored "
+             "directory (default: every company in the archive)",
+    )
+    parser.add_argument(
+        "--fast", "--sic-index", dest="fast", action="store_true",
+        help="fast widening: index stored submissions locally, "
+             "then fetch remaining directory CIKs in parallel "
+             "behind one shared rate limiter, storing only "
+             "sic_index rows (default mode stores full submissions "
+             "sequentially)",
+    )
+    parser.add_argument(
+        "--workers", type=_workers_arg,
+        default=sic_index.DEFAULT_WORKERS, metavar="N",
+        help="parallel workers for --fast (default %(default)s, "
+             f"max {sic_index.MAX_WORKERS}; aggregate rate is "
+             "capped by --rate-per-second regardless)",
+    )
+    parser.add_argument(
+        "--rate-per-second", type=_rate_arg,
+        default=sic_index.DEFAULT_RATE_PER_SECOND, metavar="RATE",
+        help="aggregate request-rate cap for --fast (default "
+             "%(default)s, max 10 = SEC fair access)",
+    )
+    parser.add_argument(
+        "--max-age-days", type=_max_age_arg,
+        default=sic_index.DEFAULT_MAX_AGE_DAYS, metavar="DAYS",
+        help="sic_index freshness window for --fast/--bulk-zip "
+             "skip decisions (default %(default)s)",
+    )
+    parser.add_argument(
+        "--skip-fresh", action="store_true",
+        help="with --bulk-zip, skip CIKs already fresh in the "
+             "sic_index (chunk a huge archive resumably with "
+             "--limit)",
+    )
+    parser.add_argument(
+        "--lookup-cik", metavar="CIK", default=None,
+        help="print same-SIC peer candidates for this CIK "
+             "(sic_index first, stored submissions fallback); "
+             "read-only, no DATA_USER_AGENT needed",
+    )
+    parser.add_argument(
+        "--lookup-symbol", metavar="SYMBOL", default=None,
+        help="print same-SIC peer candidates for this ticker "
+             "(read-only, no DATA_USER_AGENT needed)",
+    )
+    parser.add_argument(
+        "--peers-limit", type=_positive_int,
+        default=sic_index.DEFAULT_PEERS_LIMIT, metavar="N",
+        help="max peer candidates returned by --lookup-* "
+             "(default %(default)s)",
+    )
     return parser
 
 
-def main(argv=None, *, fetch_submissions_fn=None, sleep_fn=None):
-    """CLI entry: print the JSON summary; 0 clean, 1 partial, 2 setup."""
+def _print_summary(summary, *, show_planned=False):
+    planned = summary.pop("planned_ciks", None)
+    if planned is not None:
+        summary["planned_ciks_preview"] = planned[:10]
+        if show_planned:
+            summary["planned_ciks"] = planned
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+def main(argv=None, *, fetch_submissions_fn=None, sleep_fn=None,
+         fetch_fn=None, download_fn=None, rate_limiter=None):
+    """CLI entry: print the JSON summary; 0 clean, 1 partial, 2 setup.
+
+    Modes: default full-submissions ingest (unchanged); ``--fast``
+    parallel SIC-index ingest; ``--bulk-zip`` local bulk archive
+    ingest (optionally ``--download-bulk-zip`` first);
+    ``--lookup-cik``/``--lookup-symbol`` read-only peers lookup.
+    Local-file, lookup, and dry-run modes need no
+    ``DATA_USER_AGENT`` because no network runs. ``fetch_fn`` /
+    ``download_fn`` / ``rate_limiter`` are test injection points.
+    """
     sec.load_env()  # .env on start; real env wins
-    args = build_parser().parse_args(argv)
-    if not args.dry_run:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    modes = sum([
+        bool(args.fast), bool(args.bulk_zip),
+        bool(args.lookup_cik or args.lookup_symbol),
+    ])
+    if modes > 1:
+        parser.error(
+            "--fast, --bulk-zip, and --lookup-* are mutually "
+            "exclusive"
+        )
+    if args.download_bulk_zip and not args.bulk_zip:
+        parser.error("--download-bulk-zip requires --bulk-zip PATH")
+    if args.lookup_cik and args.lookup_symbol:
+        parser.error(
+            "--lookup-cik and --lookup-symbol are mutually exclusive"
+        )
+    needs_network = not args.dry_run and (
+        args.download_bulk_zip or args.fast
+        or not (args.bulk_zip or args.lookup_cik
+                or args.lookup_symbol)
+    )
+    if needs_network:
         agent = os.environ.get("DATA_USER_AGENT", "")
         if "@" not in agent or not agent.strip():
             # Name only, never the value (same rule as cli.py/config).
@@ -535,11 +716,122 @@ def main(argv=None, *, fetch_submissions_fn=None, sleep_fn=None):
                 file=sys.stderr,
             )
             return 2
+
+    if args.lookup_cik or args.lookup_symbol:
+        try:
+            result = find_same_sic_peers(
+                cik=args.lookup_cik, symbol=args.lookup_symbol,
+                limit=args.peers_limit,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
+    if args.bulk_zip:
+        retrieved_at = None
+        download_summary = None
+        if args.download_bulk_zip:
+            if args.dry_run:
+                _print_summary({
+                    "dry_run": True,
+                    "would_download": args.bulk_url,
+                    "bulk_zip": args.bulk_zip,
+                    "note": "no network, no writes on a dry run",
+                })
+                return 0
+            try:
+                download_summary = fetch_bulk_submissions_zip(
+                    args.bulk_zip, url=args.bulk_url,
+                    download_fn=download_fn,
+                )
+            except Exception as exc:
+                print(
+                    "error: bulk submissions download failed "
+                    f"({_failure_code(exc)}); the archive exceeds "
+                    "the sec.download 64 MiB cap -- download it "
+                    "once and ingest the local file with "
+                    "--bulk-zip",
+                    file=sys.stderr,
+                )
+                return 1
+            retrieved_at = download_summary["retrieved_at"]
+        directory = None
+        if args.only_directory:
+            try:
+                directory, _stored, _with_sic = load_stored_state()
+            except PeersUniverseError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        if retrieved_at is None:
+            # Local archive: file mtime is the honest retrieval
+            # proxy, so an old zip cannot look freshly retrieved.
+            try:
+                mtime = Path(args.bulk_zip).stat().st_mtime
+            except OSError as exc:
+                print(
+                    f"error: bulk zip unreadable "
+                    f"({type(exc).__name__})",
+                    file=sys.stderr,
+                )
+                return 2
+            retrieved_at = datetime.fromtimestamp(
+                mtime, tz=UTC).isoformat()
+        try:
+            summary = ingest_bulk_submissions_zip(
+                args.bulk_zip, directory=directory,
+                retrieved_at=retrieved_at, limit=args.limit,
+                offset=args.offset,
+                skip_fresh=args.skip_fresh,
+                max_age_days=args.max_age_days,
+                dry_run=args.dry_run,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if download_summary is not None:
+            summary["download"] = download_summary
+        summary["candidate_universe_definition"] = \
+            SIC_INDEX_UNIVERSE_DEFINITION
+        _print_summary(summary)
+        return 1 if summary["reject_count"] else 0
+
     try:
         directory, stored, with_sic = load_stored_state()
     except PeersUniverseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    if args.fast:
+        limiter = rate_limiter
+        if limiter is None and sleep_fn is not None:
+            limiter = SharedRateLimiter(
+                args.rate_per_second, sleep=sleep_fn)
+        try:
+            summary = collect_sic_index(
+                directory,
+                fetch_fn=fetch_fn or fetch_submissions_fn,
+                workers=args.workers,
+                rate_per_second=args.rate_per_second,
+                rate_limiter=limiter,
+                limit=args.limit, offset=args.offset,
+                refresh=args.refresh,
+                max_age_days=args.max_age_days,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        summary["candidate_universe_definition"] = \
+            SIC_INDEX_UNIVERSE_DEFINITION
+        _print_summary(summary, show_planned=args.show_planned)
+        stored_rejects = (
+            (summary.get("stored_indexing") or {}).get(
+                "reject_count", 0)
+        )
+        return 1 if summary["failed_count"] or stored_rejects else 0
+
     summary = collect_peers_universe(
         directory, stored,
         fetch_submissions_fn=fetch_submissions_fn,
@@ -547,11 +839,7 @@ def main(argv=None, *, fetch_submissions_fn=None, sleep_fn=None):
         delay_seconds=args.delay_seconds, dry_run=args.dry_run,
         sleep_fn=sleep_fn, stored_with_sic_ciks=with_sic,
     )
-    planned = summary.pop("planned_ciks")
-    summary["planned_ciks_preview"] = planned[:10]
-    if args.show_planned:
-        summary["planned_ciks"] = planned
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    _print_summary(summary, show_planned=args.show_planned)
     return 1 if summary["failed_count"] else 0
 
 
