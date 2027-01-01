@@ -202,11 +202,11 @@ class AccuracyBlockedTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), template)
         self.assertTrue(accuracy.template_text("prices", "csv").startswith("symbol,date,"))
 
-    def test_readme_accuracy_blocker_recorded(self):
+    def test_readme_accuracy_scope_recorded(self):
         text = read("README.md")
-        self.assertIn("Accuracy status (0.8.0): **BLOCKED", text)
-        self.assertIn("no such\ncontact email was provided", text)
-        self.assertIn("Offline results: none published", text)
+        self.assertIn("Accuracy status (0.8.0): **no live result published", text)
+        self.assertIn("out of scope for this academic release", text)
+        self.assertIn("no sample size or error statistic is claimed", text)
 
 
 class SchedulerHealthTest(unittest.TestCase):

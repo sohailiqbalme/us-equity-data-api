@@ -342,22 +342,16 @@ UI, or a token with the workflows permission): the GitHub App used for
 automated pushes cannot push workflow files and gets a 403, so a green
 local suite does not by itself mean CI is running.
 
-Accuracy status (0.8.0): **BLOCKED, no live result published.** The
-live SEC cross-check (`python accuracy.py --kind directory --live-sec`)
-requires `DATA_USER_AGENT` with a real contact email, and no such
-contact email was provided for this release, so the live check was not
-run and no sample size, error statistic or mismatch list exists to
-publish -- any number here would be fabricated. The refusal path is
-verified by unit tests (exit code 3, no request attempted, blocked
-report with null numeric fields). Offline results: none published
-either; the offline reference-file mode is exercised only against
-synthetic test fixtures, which are not accuracy evidence. Publishable
-report skeleton: `python accuracy.py --report-template`; reference
-file templates: `python accuracy.py --template csv|json`. To unblock,
-the operator sets `DATA_USER_AGENT="<project name> <real contact
-email>"` in their own environment (never committed) and runs the live
-check against their collected database, then publishes the generated
-JSON/Markdown report (`--json-out` / `--md-out`).
+Accuracy status (0.8.0): **no live result published; live accuracy
+checking is out of scope for this academic release.** The cross-check
+tool (`python accuracy.py`) works offline against an independent
+reference file and writes a JSON/Markdown error report; its offline
+mode is exercised against synthetic test fixtures, which are not
+accuracy evidence, so no sample size or error statistic is claimed.
+Report skeleton: `python accuracy.py --report-template`; reference
+file templates: `python accuracy.py --template csv|json`. Operators
+who choose to run a live check set their own `DATA_USER_AGENT` in
+their own environment (never committed), per SEC fair-access rules.
 
 `DATA_BASE_URL` can point the verify scripts at another address, but they
 refuse plain `http://` to non-loopback hosts and only follow
@@ -482,6 +476,5 @@ its output must not be presented as an official market record.
   non-loopback plain HTTP is refused.
 - Accuracy: `python accuracy.py --help` cross-checks stored data
   against an independent reference file and writes an error report;
-  live SEC checks require your real `DATA_USER_AGENT` contact email
-  and are BLOCKED (exit 3, null-number report) without one. See
+  live SEC checks are out of scope for this academic release; see
   "Accuracy status" under Verify and test.

@@ -181,4 +181,4 @@ those, 45 also had positive December 31 FINRA volume. The union contains
 cannot fill December 31 gaps. Test totals refer to local checks, including
 the restored database, rather than production certification.
 
-0.7.0 contract-hardening: see CHANGELOG 0.7.0 (provider pinning, incomplete-partition rejection, typed volume are breaking). Live accuracy run remains BLOCKED until a real SEC contact email is provided; Docker/CI unverified until workflow runs.
+0.7.0 contract-hardening: see CHANGELOG 0.7.0 (provider pinning, incomplete-partition rejection, typed volume are breaking). Live accuracy checking and optional Massive feed are out of scope for this academic release by maintainer decision; Docker/CI unverified until workflow runs.
