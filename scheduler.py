@@ -508,6 +508,169 @@ class StateStore:
             raise
 
 
+# ---------------------------------------------------------------------------
+# Structured logging (JSON lines, secrets/PII redacted) and health data
+# ---------------------------------------------------------------------------
+
+_SECRET_KEY_RE = re.compile(
+    r"(secret|token|password|passwd|api[_-]?key|authorization|credential|"
+    r"private[_-]?key|cookie|session)",
+    re.IGNORECASE,
+)
+_PII_KEY_RE = re.compile(r"(e-?mail|phone|address|contact)", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|AUTHORIZATION)[A-Z0-9_]*)"
+    r"\s*=\s*\S+"
+)
+_LOG_LEVELS = ("debug", "info", "warning", "error")
+
+
+def redact_for_log(value, key=None):
+    """Copy of ``value`` safe to log: secrets and PII removed.
+
+    Dict keys naming a secret (``*key*``, ``*token*``, ``password``,
+    ``authorization``, ...) or PII (``email``, ``phone``, ...) have
+    their values replaced wholesale; inside strings, bearer tokens,
+    ``NAME=value`` secret assignments and email addresses are
+    redacted. Strings are truncated so one field cannot flood logs.
+    """
+    if key is not None and (_SECRET_KEY_RE.search(str(key)) or _PII_KEY_RE.search(str(key))):
+        return "[redacted]"
+    if isinstance(value, dict):
+        return {str(k): redact_for_log(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_for_log(item) for item in value]
+    if isinstance(value, str):
+        text = _BEARER_RE.sub("Bearer [redacted]", value)
+        text = _KV_SECRET_RE.sub(r"\1=[redacted]", text)
+        text = _EMAIL_RE.sub("[redacted-email]", text)
+        return text[:500]
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return redact_for_log(str(value))
+
+
+def structured_log_line(event, level="info", now=None, **fields):
+    """One JSON log line: ``ts``, ``level``, ``event`` plus fields.
+
+    Fields pass through :func:`redact_for_log`, so callers may pass
+    job names, statuses and counts freely but never need to remember
+    to scrub a key, token or contact email themselves.
+    """
+    now = datetime.now(UTC) if now is None else _aware(now)
+    level = str(level).lower()
+    payload = {
+        "ts": now.astimezone(UTC).isoformat(),
+        "level": level if level in _LOG_LEVELS else "info",
+        "event": redact_for_log(str(event))[:120],
+    }
+    payload.update(redact_for_log(fields))
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def scheduler_health(env=None, state_path=None, now=None, states=None):
+    """Health snapshot per collector, ready for an API route to serve.
+
+    Signature for the coordinator wiring the route (no route exists
+    yet; this function is the contract)::
+
+        scheduler_health(env=None, state_path=None, now=None,
+                         states=None) -> dict
+
+    ``env`` defaults to ``os.environ`` (job definitions and the
+    ``DATA_DB``-relative state path are derived from it);
+    ``state_path`` overrides the ``scheduler-status.json`` location;
+    ``now`` is an aware datetime (default: current UTC); ``states``
+    optionally supplies in-memory ``{job: JobState}`` instead of
+    reading the state file. Reading never runs a job, takes no lock
+    and writes nothing; a missing/corrupt state file reads as
+    "never run", exactly like the scheduler itself treats it.
+
+    Returns a JSON-serializable dict::
+
+        {
+          "generated_at": iso8601, "healthy": bool,
+          "state_path": str, "state_file_exists": bool,
+          "collectors": [ {name, enabled, disabled_reason, cadence,
+              interval_seconds, last_run, last_finished, next_run,
+              last_status, success (True/False/None),
+              consecutive_failures, last_error (redacted),
+              age_seconds, stale, stale_reason, overdue}, ... ],
+          "stale_sources": [name, ...],   # enabled and stale
+          "failed_sources": [name, ...],  # enabled, last run failed
+          "never_run": [name, ...],       # enabled, no finished run
+        }
+
+    A collector is stale when it is enabled and either it has never
+    finished a run, or its last finished run is older than twice
+    its interval (prices, the market-close job: older than 4 days,
+    covering a weekend plus a holiday). Disabled collectors are
+    listed but never count as stale/failed and never make the
+    snapshot unhealthy.
+    """
+    env = dict(os.environ if env is None else env)
+    now = datetime.now(UTC) if now is None else _aware(now)
+    path = Path(state_path) if state_path else default_state_path(env)
+    if states is None:
+        states = StateStore(path).load()
+    collectors = []
+    stale_sources, failed_sources, never_run = [], [], []
+    for job in build_job_defs(env, today=now.astimezone(MARKET_TZ).date()):
+        state = states.get(job.name) or JobState()
+        threshold = job.interval_seconds * 2 if job.interval_seconds else 4 * 86400
+        anchor = state.last_finished or state.last_run
+        age = (now - anchor).total_seconds() if anchor else None
+        if not job.enabled:
+            stale, stale_reason = False, None
+        elif anchor is None:
+            stale, stale_reason = True, "never_run"
+        elif age is not None and age > threshold:
+            stale, stale_reason = True, f"last run {int(age)}s ago (limit {threshold}s)"
+        else:
+            stale, stale_reason = False, None
+        if job.enabled and stale:
+            stale_sources.append(job.name)
+        if job.enabled and state.last_status in ("failed", "timeout"):
+            failed_sources.append(job.name)
+        if job.enabled and anchor is None:
+            never_run.append(job.name)
+        next_run = state.next_run
+        if job.enabled and next_run is None:
+            next_run = initial_next_run(job, now)
+        collectors.append(
+            {
+                "name": job.name,
+                "enabled": job.enabled,
+                "disabled_reason": job.disabled_reason,
+                "cadence": job.cadence,
+                "interval_seconds": job.interval_seconds,
+                "last_run": state.last_run.astimezone(UTC).isoformat() if state.last_run else None,
+                "last_finished": state.last_finished.astimezone(UTC).isoformat() if state.last_finished else None,
+                "next_run": next_run.astimezone(UTC).isoformat() if next_run else None,
+                "last_status": state.last_status,
+                "success": True if state.last_status == "ok" else False if state.last_status in ("failed", "timeout") else None,
+                "consecutive_failures": state.consecutive_failures,
+                "last_error": redact_for_log(state.last_error) if state.last_error else None,
+                "age_seconds": int(age) if age is not None else None,
+                "stale": stale,
+                "stale_reason": stale_reason,
+                "overdue": bool(job.enabled and next_run and next_run <= now),
+            }
+        )
+    return {
+        "generated_at": now.astimezone(UTC).isoformat(),
+        "healthy": not stale_sources and not failed_sources,
+        "state_path": str(path),
+        "state_file_exists": path.is_file(),
+        "collectors": collectors,
+        "stale_sources": stale_sources,
+        "failed_sources": failed_sources,
+        "never_run": never_run,
+    }
+
+
 @contextlib.contextmanager
 def _daemon_lock(state_path):
     """Refuse a second daemon for the same database (flock, fail fast)."""
@@ -792,6 +955,21 @@ class Scheduler:
                     signal.signal(sig, handler)
 
     # -- listing -----------------------------------------------------------
+
+    def health(self, now=None):
+        """scheduler_health() over this scheduler's env/state (in-memory)."""
+        return scheduler_health(
+            env=self.env,
+            state_path=self.state_path,
+            now=now or self.now_fn(),
+            states=self.states,
+        )
+
+    def log_event(self, event, level="info", **fields):
+        """Emit one redacted structured (JSON) log line; returns it."""
+        line = structured_log_line(event, level=level, now=self.now_fn(), **fields)
+        self.log(line)
+        return line
 
     def format_schedule(self, now=None):
         now = now or self.now_fn()

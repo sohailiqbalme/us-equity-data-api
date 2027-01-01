@@ -27,6 +27,49 @@ Your responsibilities as a user
   are not fully confirmed.
 - Nothing this software returns is investment advice. It is built for
   research and analysis use; see README.md for measured limits.
+- Supervisor or institutional permission to collect data for a
+  project (for example a university supervisor allowing scraping for
+  a final-year project) does NOT override any source's own terms,
+  rate limits, robots/fair-access rules or display rights. Where a
+  source's terms and a supervisor's permission differ, the source's
+  terms govern. Permission to collect is also not permission to
+  display, redistribute, value or trade on the data.
+
+Permission basis per source (summary)
+-------------------------------------
+Every API response carries display_rights for its source,
+valuation_eligible=false and live_use_allowed=false. The basis on
+which each source may be collected at all is:
+
+- SEC EDGAR, US Treasury, BLS, Federal Reserve: public government
+  data/feeds, collected under each agency's fair-access rules
+  (SEC: declared DATA_USER_AGENT contact, modest rates).
+  display_rights: not_granted_by_this_api (the API grants nothing;
+  the agency's terms govern any display).
+- Nasdaq Trader, FINRA: public directories/files under each
+  operator's terms of use; presence/reference use only here.
+  display_rights: not_granted_by_this_api.
+- DoltHub post-no-preference/stocks (prices/actions): public
+  database, upstream provenance and redistribution rights
+  unconfirmed -- research candidates only, academic/research use,
+  no display, no valuation, no redistribution.
+  display_rights: not_granted_by_this_api.
+- securities-js/market-data archive (prices/actions): CC BY 4.0
+  from its authors (credit required, modified form served), but
+  upstream origins are mixed, so CC BY credit does not clear every
+  upstream restriction. display_rights: not_granted_by_this_api.
+- Apple investor relations: public issuer page, only when
+  explicitly enabled. display_rights: not_granted_by_this_api.
+- Massive: only under the operator's own account and authorization
+  for the specific use, with separate display authorization before
+  anything is shown to anyone (permission_required until asserted,
+  then operator_authorized; the flags record an assertion, they
+  cannot grant rights).
+- NewsPulse (local): separate project; its records carry their own
+  provenance and terms. display_rights: not_granted_by_this_api.
+- Manual CSV imports: only data the operator is permitted to use,
+  cited by a public source URL. display_rights:
+  not_granted_by_this_api.
 
 Data sources
 ------------
@@ -106,4 +149,9 @@ and its output must not be presented as investment advice or as an official
 market record. Coverage and accuracy limits are stated in README.md and
 RELEASE.md.
 
-Usage scope: research (default), academic, and internal use. Display rights are per source and are not granted by this API unless stated (display_rights field); valuation_eligible and live_use_allowed remain false until rights are granted.
+Usage scope: academic (default; DATA_USAGE_SCOPE may select
+research or internal -- allowed values academic, research,
+internal). Display rights are per source and are not granted by
+this API unless stated (display_rights field); valuation_eligible
+and live_use_allowed remain false until rights are granted.
+Supervisor permission to collect does not override source terms.

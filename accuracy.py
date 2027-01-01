@@ -651,6 +651,96 @@ def render_markdown(report):
 
 
 # --------------------------------------------------------------------------
+# Blocked / template reports (no fabricated numbers)
+# --------------------------------------------------------------------------
+
+
+def blocked_report(blocker, kind="prices", generated_at=None):
+    """Report for a check that could not run. Numbers are null, not 0.
+
+    A blocked run compared nothing, so sample_size / fields_compared /
+    mismatch_count are None (unknown, not zero) and the verdict is
+    BLOCKED -- never PASS, and never a fabricated error statistic.
+    """
+    return {
+        "generated_at": generated_at or datetime.now(UTC).isoformat(),
+        "kind": kind,
+        "verdict": "BLOCKED",
+        "blocker": str(blocker),
+        "sample_size": None,
+        "stored_rows_considered": None,
+        "stored_rows_matched": None,
+        "missing_in_stored": None,
+        "extra_in_stored": None,
+        "fields_compared": None,
+        "mismatch_count": None,
+        "mismatches_truncated": False,
+        "fields": {},
+        "mismatches": [],
+        "warnings": [
+            "No comparison was performed; every numeric field is null. "
+            "Do not quote this report as an accuracy result."
+        ],
+    }
+
+
+def render_blocked_markdown(report):
+    return "\n".join(
+        [
+            "# Accuracy cross-check report",
+            "",
+            f"- Generated: {report['generated_at']}",
+            f"- Kind: {report['kind']}",
+            "- Verdict: **BLOCKED**",
+            f"- Blocker: {report['blocker']}",
+            "- Sample size: not run (null, not zero)",
+            "- Fields compared: not run",
+            "- Mismatches: not run",
+            "",
+            "No comparison was performed and no accuracy number is "
+            "claimed. Resolve the blocker above, then re-run; the "
+            "offline reference-file mode (--reference FILE) needs no "
+            "contact identity.",
+            "",
+        ]
+    )
+
+
+def report_template_markdown():
+    """Publishable report skeleton with placeholders, not results."""
+    return """# Accuracy cross-check report (template)
+
+- Generated: <ISO-8601 UTC, filled by accuracy.py>
+- Kind: <prices|actions|directory>
+- Database (read-only): <path>
+- Reference: <independent source file, or live SEC directory URL>
+- Sample size (reference rows): <filled by accuracy.py>
+- Stored rows considered / matched: <filled>
+- Missing in stored: <filled>
+- Fields compared: <filled>
+- Mismatches: <filled, list below>
+- Tolerances: abs=<...> rel=<...>
+- Verdict: <PASS|FAIL|BLOCKED>
+
+## Per-field errors
+
+| field | compared | mismatches | max abs error | mean abs error |
+|---|---:|---:|---:|---:|
+| <field> | <filled> | <filled> | <filled> | <filled> |
+
+## Mismatches
+
+<filled list, or "None.">
+
+A PASS means the sampled stored values match this reference within
+the stated tolerances. It does not certify values outside the
+sample, other fields, or the reference itself. A BLOCKED report
+compared nothing: its numeric fields are null and it must never be
+quoted as an accuracy result.
+"""
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -700,11 +790,17 @@ def build_parser():
                         help="write a reference template (.csv or .json) and exit")
     parser.add_argument("--template", choices=("csv", "json"),
                         help="print a reference template to stdout and exit")
+    parser.add_argument("--report-template", action="store_true",
+                        help="print the publishable Markdown report "
+                             "template (placeholders only) and exit")
     return parser
 
 
 def run(args, env=None):
     env = os.environ if env is None else env
+    if args.report_template:
+        sys.stdout.write(report_template_markdown())
+        return 0
     if args.template:
         sys.stdout.write(template_text(args.kind, args.template))
         return 0
@@ -809,6 +905,18 @@ def main(argv=None, env=None):
         return run(args, env=env)
     except BlockedError as exc:
         print(str(exc), file=sys.stderr)
+        # A blocked run still publishes an honest report when asked:
+        # verdict BLOCKED, numeric fields null, exact blocker recorded.
+        if args.json_out or args.md_out:
+            report = blocked_report(str(exc), kind=args.kind)
+            if args.json_out:
+                Path(args.json_out).write_text(
+                    json.dumps(report, indent=2) + "\n", encoding="utf-8"
+                )
+            if args.md_out:
+                Path(args.md_out).write_text(
+                    render_blocked_markdown(report), encoding="utf-8"
+                )
         return 3
     except AccuracyError as exc:
         print(f"error: {exc}", file=sys.stderr)

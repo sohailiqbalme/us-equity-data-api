@@ -17,6 +17,25 @@ MAX_TOTAL_BYTES = 128 * 1024 * 1024
 PAGE_LIMIT = 100  # limit=100 requested for splits/dividends
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.$\-]{0,23}$")
 COUNT_FIELDS = ("count", "resultsCount", "total_count", "totalCount")
+# Provider rate-limit pacing: default 12.2s between requests stays
+# under a 5-requests/minute plan. MASSIVE_MIN_INTERVAL_SECONDS may
+# raise it (or lower it only when the authorized plan allows more);
+# invalid values are rejected, never silently ignored.
+DEFAULT_MIN_INTERVAL_SECONDS = 12.2
+
+
+def min_interval_seconds(env=None):
+    env = os.environ if env is None else env
+    raw = env.get("MASSIVE_MIN_INTERVAL_SECONDS")
+    if raw is None or raw == "":
+        return DEFAULT_MIN_INTERVAL_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("MASSIVE_MIN_INTERVAL_SECONDS must be a number") from None
+    if not 0 <= value <= 3600:
+        raise ValueError("MASSIVE_MIN_INTERVAL_SECONDS must be 0..3600")
+    return value
 
 
 def _page_count(data):
@@ -194,7 +213,7 @@ def _sync(start, end, token):
                     raise ValueError("too many provider pages")
                 if current != url:
                     _check_next_url(current, url, day)
-                time.sleep(12.2)
+                time.sleep(min_interval_seconds())
                 raw = get(current, token)
                 total_bytes += len(raw)
                 if total_bytes > MAX_TOTAL_BYTES:

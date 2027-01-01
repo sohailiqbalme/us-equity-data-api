@@ -24,3 +24,4 @@
 !statement_facts.py
 !serve.py
 !accuracy.py
+!version.py

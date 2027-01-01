@@ -6,11 +6,13 @@ with provenance (source, retrieval/storage time, and SHA-256 digest) on
 every response.
 
 - Repository: https://github.com/sohailiqbalme/us-equity-data-api
-- Version: 0.6.0 (see [CHANGELOG.md](CHANGELOG.md))
+- Version: 0.8.0 (single source: `version.py`; see [CHANGELOG.md](CHANGELOG.md))
 - Licence: MIT for the code (see [LICENSE](LICENSE)); data rights are
   separate and covered in [NOTICE](NOTICE)
-- Scope: research and analysis use by any self-hosting user. **Not investment advice, not an
-  official market record, and not a production data service.**
+- Scope: academic use by default (`usage_scope=academic`;
+  `DATA_USAGE_SCOPE` may select `research` or `internal` -- see
+  Data rights). **Not investment advice, not an official market
+  record, and not a production data service.**
 - Architecture: acquisition and delivery are separate — background
   workers scrape once, the API serves stored verified data repeatedly
   and never scrapes on request. See [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -83,7 +85,9 @@ Keep the key out of Git and out of shell history files you share. The same
 key is used by the server and by your consuming backend; it never belongs
 in a browser or a mobile app.
 
-Optional environment: `DATA_DB` (database path, default `market.sqlite`),
+Optional environment: `DATA_USAGE_SCOPE` (`academic` default, or
+`research` / `internal`; any other value falls back to `academic`),
+`DATA_DB` (database path, default `market.sqlite`),
 `REQUIRED_DATA` (readiness requirements, default `directory:US`),
 `MAX_AGE_SECONDS` (readiness freshness window, default `172800`),
 `SYMBOLS`, `ISSUER_CIKS`, `MANAGER_CIKS`, `NEWS_SYMBOLS` (refresh scope),
@@ -302,8 +306,15 @@ capacity before large imports — raw source bytes are retained by
 digest.
 
 Back up with `python backup.py PATH` (SQLite online backup, source opened
-read-only, destination created `0600`, SHA-256 printed). Backups are not
-encrypted; protect them like the database.
+read-only, destination created `0600`, SHA-256 printed). Restore with
+`python backup.py --restore BACKUP DEST` (add `--sha256 HEX` with the
+digest printed at backup time, and `--overwrite` only to replace an
+existing destination; the restored copy is integrity-checked before it
+replaces anything). Backups are not encrypted; protect them like the
+database. Scheduler health data (last/next run per collector,
+success/failure, stale sources) is available to code as
+`scheduler.scheduler_health()`; the HTTP health route wiring is
+documented in that function's docstring.
 
 ## Verify and test
 
@@ -320,6 +331,33 @@ With the service running and the same key in your environment:
 python verify_combined.py 2026-12-31 new-evidence   # session sweep + gap inventory
 python verify_market.py                             # 2026 year-end archive sweep
 ```
+
+CI: `.github/workflows/test.yml` runs the full unit suite (offline --
+no network in unit tests; live paths are mocked and the SEC live check
+refuses without a real contact) plus the offline blackbox on push and
+pull request, on pinned Python 3.12 with hash-pinned dependencies
+(`pip install --require-hashes -r requirements.lock`). **The workflow
+file must be added/updated manually by the repository owner** (GitHub
+UI, or a token with the workflows permission): the GitHub App used for
+automated pushes cannot push workflow files and gets a 403, so a green
+local suite does not by itself mean CI is running.
+
+Accuracy status (0.8.0): **BLOCKED, no live result published.** The
+live SEC cross-check (`python accuracy.py --kind directory --live-sec`)
+requires `DATA_USER_AGENT` with a real contact email, and no such
+contact email was provided for this release, so the live check was not
+run and no sample size, error statistic or mismatch list exists to
+publish -- any number here would be fabricated. The refusal path is
+verified by unit tests (exit code 3, no request attempted, blocked
+report with null numeric fields). Offline results: none published
+either; the offline reference-file mode is exercised only against
+synthetic test fixtures, which are not accuracy evidence. Publishable
+report skeleton: `python accuracy.py --report-template`; reference
+file templates: `python accuracy.py --template csv|json`. To unblock,
+the operator sets `DATA_USER_AGENT="<project name> <real contact
+email>"` in their own environment (never committed) and runs the live
+check against their collected database, then publishes the generated
+JSON/Markdown report (`--json-out` / `--md-out`).
 
 `DATA_BASE_URL` can point the verify scripts at another address, but they
 refuse plain `http://` to non-loopback hosts and only follow
@@ -374,7 +412,12 @@ securities-js/market-data (CC BY 4.0, credit required, mixed upstream
 origins), Apple's investor-relations page, Massive (only with your own
 authorization and display rights), and local NewsPulse signals. Collect
 your own data with your own SEC contact and your own generated key; do
-not redistribute collected provider data. Full details: [NOTICE](NOTICE).
+not redistribute collected provider data. Supervisor or
+institutional permission to collect data for a project does **not**
+override any source's own terms, rate limits or display rights.
+`display_rights` is per source, and `valuation_eligible=false` /
+`live_use_allowed=false` on every response until rights change.
+Full details: [NOTICE](NOTICE).
 
 ## Security notes
 
@@ -414,7 +457,7 @@ its output must not be presented as an official market record.
 - DoltHub database: https://www.dolthub.com/repositories/post-no-preference/stocks
 - Historical archive: https://github.com/securities-js/market-data (CC BY 4.0)
 
-## Contract notes (0.7.0)
+## Contract notes (0.8.0)
 
 - Market/universe reads require a pinned `provider` parameter;
   `provider=combined` is explicit-only and lists `providers_included`.
@@ -426,7 +469,9 @@ its output must not be presented as an official market record.
 - Every data response carries provenance (source URL, retrieved_at,
   freshness, completeness, content hash) and licence fields
   (`usage_scope`, `display_rights`, `valuation_eligible=false`,
-  `live_use_allowed=false`). Research/academic/internal use only;
+  `live_use_allowed=false`). `usage_scope` defaults to `academic`
+  (changed from `research` in 0.8.0; `DATA_USAGE_SCOPE` may select
+  `research` or `internal`). Academic/research/internal use only;
   no live use until display rights are granted per source.
 - Filings: `GET /v1/companies/{cik}/filings` is the clean CIK-keyed
   contract; symbol-keyed routes remain for compatibility.
@@ -437,4 +482,6 @@ its output must not be presented as an official market record.
   non-loopback plain HTTP is refused.
 - Accuracy: `python accuracy.py --help` cross-checks stored data
   against an independent reference file and writes an error report;
-  live SEC checks require your real `DATA_USER_AGENT` contact email.
+  live SEC checks require your real `DATA_USER_AGENT` contact email
+  and are BLOCKED (exit 3, null-number report) without one. See
+  "Accuracy status" under Verify and test.

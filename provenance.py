@@ -32,19 +32,40 @@ ACCESSION_RE = re.compile(r"\d{10}-\d{2}-\d{6}")
 
 # Licence / scope contract, consumer-neutral. Every data response
 # carries these fields so no consumer has to infer rights from the
-# endpoint it happened to call. usage_scope defaults to "research";
-# "academic" and "internal" are the other allowed values. This API
-# grants no display, redistribution, valuation or live-use rights:
-# the source's own terms govern, and one source (Massive) is hidden
-# entirely until the operator asserts display authorization.
-USAGE_SCOPE_DEFAULT = "research"
-USAGE_SCOPES_ALLOWED = ["research", "academic", "internal"]
+# endpoint it happened to call. usage_scope defaults to "academic"
+# (0.8.0; previously "research"); the operator may configure
+# DATA_USAGE_SCOPE to one of the allowed values below. An unset,
+# blank or unrecognised value falls back to the academic default --
+# configuration can never widen the scope beyond the allowed list,
+# and no value grants display, redistribution, valuation or
+# live-use rights: the source's own terms govern, supervisor /
+# institutional permission to collect does not override them, and
+# one source (Massive) is hidden entirely until the operator
+# asserts display authorization.
+USAGE_SCOPE_DEFAULT = "academic"
+USAGE_SCOPES_ALLOWED = ["academic", "research", "internal"]
+USAGE_SCOPE_ENV = "DATA_USAGE_SCOPE"
 NO_LIVE_USE_BOUNDARY = (
-    "Research, academic or internal use only. Not for live trading, "
+    "Academic, research or internal use only. Not for live trading, "
     "valuation, display or redistribution; valuation_eligible is "
-    "always false and no display rights are granted by this API. "
-    "The source's own licence terms govern any further use."
+    "always false, live_use_allowed is always false, and no display "
+    "rights are granted by this API. The source's own licence terms "
+    "govern any further use; supervisor or institutional permission "
+    "to collect does not override source terms."
 )
+
+
+def usage_scope(env=None):
+    """Configured usage scope: DATA_USAGE_SCOPE or the academic default.
+
+    ``env`` is a mapping (defaults to ``os.environ``). Only the exact
+    allowed values (case-insensitive, surrounding whitespace ignored)
+    are honoured; anything else returns USAGE_SCOPE_DEFAULT so a typo
+    fails closed to academic instead of inventing a wider scope.
+    """
+    env = os.environ if env is None else env
+    raw = str(env.get(USAGE_SCOPE_ENV) or "").strip().lower()
+    return raw if raw in USAGE_SCOPES_ALLOWED else USAGE_SCOPE_DEFAULT
 PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
 # provider=combined is an explicit opt-in merge of these providers
 # (plus "massive" only when display authorization is asserted); rows
@@ -74,7 +95,7 @@ def display_rights_for(source=None, provider=None):
 
 def licence_fields(source=None, provider=None):
     return {
-        "usage_scope": USAGE_SCOPE_DEFAULT,
+        "usage_scope": usage_scope(),
         "usage_scopes_allowed": list(USAGE_SCOPES_ALLOWED),
         "display_rights": display_rights_for(source, provider),
         "valuation_eligible": False,
@@ -332,8 +353,8 @@ def verified_read(kind, key):
             "full_snapshot_sha256": sha(body.encode()),
             "source_replayed": True,
             "verification": VERIFICATION,
-            "rights": "private research, display rights not inferred",
-            "usage_scope": USAGE_SCOPE_DEFAULT,
+            "rights": "private academic/research, display rights not inferred",
+            "usage_scope": usage_scope(),
             "display_rights": display_rights_for(url),
             "valuation_eligible": False,
         },
@@ -666,8 +687,8 @@ def market_record(row):
                 ]
             ),
             "verification": VERIFICATION,
-            "rights": "research only",
-            "usage_scope": USAGE_SCOPE_DEFAULT,
+            "rights": "academic/research only, display rights not inferred",
+            "usage_scope": usage_scope(),
             "display_rights": display_rights_for(source, provider),
             "valuation_eligible": False,
         },

@@ -10,7 +10,14 @@ import sys
 from datetime import date
 
 from ingest import connect, parse
-from market import classify_missing_price, instrument_identity
+from market import (
+    MISSING_PRICE_REASON_EXPLANATIONS,
+    classify_missing_price,
+    fresh_price_source_status,
+    identity_completeness,
+    instrument_identity,
+    price_freshness,
+)
 from provenance import fingerprint, pointer, require, sha
 
 PROVIDERS = ("archive", "dolt", "apple", "massive", "combined")
@@ -259,6 +266,7 @@ def audit(day, provider, include_sources=False):
                 "any_event": s in events,
             }
             detail.update(instrument_identity(s, r["exchange_code"]))
+            detail.update(identity_completeness(detail))
             details.append(detail)
         summary = dict(
             as_of=day,
@@ -290,6 +298,22 @@ def audit(day, provider, include_sources=False):
             },
         )
         summary["missing_session_prices"] = len(details) - summary["price_on_date"]
+        summary["universe_total"] = len(details)
+        summary["covered"] = summary["price_on_date"]
+        summary["missing"] = summary["missing_session_prices"]
+        summary["explained_missing"] = sum(
+            1 for d in details if d["missing_reason"]
+        )
+        summary["unexplained_missing"] = (
+            summary["missing"] - summary["explained_missing"]
+        )
+        summary["missing_reason_taxonomy"] = dict(
+            MISSING_PRICE_REASON_EXPLANATIONS
+        )
+        freshness = price_freshness(source_last_available_date, day)
+        summary["price_freshness"] = freshness
+        summary["stale"] = freshness["stale"]
+        summary["stale_threshold_days"] = freshness["stale_threshold_days"]
         summary["missing_reason_counts"] = dict(
             sorted(collections.Counter(
                 d["missing_reason"] for d in details if d["missing_reason"]
@@ -310,6 +334,74 @@ def audit(day, provider, include_sources=False):
         return summary, details
 
 
+
+def coverage_report(day, provider="combined", env=None):
+    """Coverage report explaining every missing symbol (100% framework).
+
+    universe_total = covered + missing; every missing symbol carries a
+    missing_reason from the taxonomy, so explained_missing == missing
+    and unexplained_missing == 0 by construction (asserted in tests).
+    Generation reads local/seeded data only and never attempts a live
+    collect; missing credentials/authorization or contact email are
+    recorded honestly under live_collect.
+    """
+    summary, details = audit(day, provider)
+    missing = [
+        {
+            "symbol": d["symbol"],
+            "venue": d["venue"],
+            "exchange_mic": d["exchange_mic"],
+            "currency": d["currency"],
+            "share_class": d["share_class"],
+            "instrument_id": d["instrument_id"],
+            "incomplete_for_valuation": d["incomplete_for_valuation"],
+            "price": None,
+            "price_status": d["price_status"],
+            "missing_reason": d["missing_reason"],
+            "missing_reason_explanation": (
+                MISSING_PRICE_REASON_EXPLANATIONS.get(d["missing_reason"])
+            ),
+            "last_price_date": d["last_price_date"],
+            "source_last_available_date": d["source_last_available_date"],
+        }
+        for d in details if d["missing_reason"]
+    ]
+    status = fresh_price_source_status(env)
+    return {
+        "as_of": summary["as_of"],
+        "provider": provider,
+        "universe_total": summary["universe_total"],
+        "covered": summary["covered"],
+        "missing": summary["missing"],
+        "explained_missing": summary["explained_missing"],
+        "unexplained_missing": summary["unexplained_missing"],
+        "explained_percent": (
+            "100" if summary["missing"] == summary["explained_missing"]
+            else None
+        ),
+        "missing_reason_counts": summary["missing_reason_counts"],
+        "missing_reason_taxonomy": dict(MISSING_PRICE_REASON_EXPLANATIONS),
+        "missing_per_symbol": missing,
+        "source_last_available_date": summary["source_last_available_date"],
+        "source_last_available_dates": summary["source_last_available_dates"],
+        "price_freshness": summary["price_freshness"],
+        "stale": summary["stale"],
+        "stale_source": summary["stale_source"],
+        "incomplete_partitions": summary["incomplete_partitions"],
+        "live_collect": {
+            "attempted": False,
+            "blocked": bool(status["live_collect_blockers"]),
+            "blockers": status["live_collect_blockers"],
+            "sources": status["sources"],
+            "note": "report generated from local stored data; live "
+                    "collection requires the listed credentials/"
+                    "authorization and is not attempted here",
+        },
+        "scope": summary["scope"],
+        "evidence": summary["evidence"],
+    }
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit("usage: universe.py YYYY-MM-DD [provider] [csv-path]")
@@ -320,6 +412,13 @@ if __name__ == "__main__":
         )
     except (ValueError, PermissionError) as exc:
         raise SystemExit(str(exc)) from None
+    if "--coverage" in sys.argv:
+        print(json.dumps(coverage_report(
+            date.fromisoformat(sys.argv[1]).isoformat(),
+            sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith("-")
+            else "archive",
+        ), indent=2))
+        raise SystemExit(0)
     print(json.dumps(result, indent=2))
     if len(sys.argv) > 3:
         with open(sys.argv[3], "w", newline="", encoding="utf-8") as f:

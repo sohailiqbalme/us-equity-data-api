@@ -1,4 +1,4 @@
-# US Equity Data API 0.7.0 | 1 January 2027
+# US Equity Data API 0.8.0 | 1 January 2027
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 

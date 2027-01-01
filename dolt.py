@@ -28,6 +28,8 @@ def address(sql, ref="master"):
 
 def fetch(sql, ref):
     url = address(sql, ref)
+    # Rate-limit respect: pace every request; curl retries transient
+    # failures (including 429, honouring Retry-After) with backoff.
     time.sleep(1)
     return subprocess.check_output(
         [
@@ -40,7 +42,7 @@ def fetch(sql, ref):
             "--max-filesize",
             "5000000",
             "--retry",
-            "2",
+            "3",
             "--retry-delay",
             "8",
             url,

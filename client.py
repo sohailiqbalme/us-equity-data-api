@@ -10,7 +10,7 @@ explicitly; there is no default and "combined" is only read when the
 caller asks for it by name (or via the combined() helper, whose name
 is the explicit opt-in). Incomplete partitions are rejected by the
 server by default; include_incomplete=True opts into flagged rows.
-Responses carry usage_scope (research by default; academic/internal
+Responses carry usage_scope (academic by default; research/internal
 allowed), display_rights and valuation_eligible=false: no live,
 valuation, display or redistribution use is granted.
 """
@@ -27,7 +27,7 @@ MAX_PAGES = 10000
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _TICKER = re.compile(r"[A-Za-z0-9.-]{1,24}")
 PROVIDERS = ("archive", "massive", "apple", "dolt", "combined")
-USAGE_SCOPES_ALLOWED = ("research", "academic", "internal")
+USAGE_SCOPES_ALLOWED = ("academic", "research", "internal")
 
 
 def _check_provider(provider):

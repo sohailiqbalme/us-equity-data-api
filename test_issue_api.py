@@ -159,10 +159,10 @@ class IssueApiBase(unittest.TestCase):
             "source_url or sources required",
         )
         self.assertIn("retrieved_at", body)
-        self.assertEqual(body["usage_scope"], "research")
+        self.assertEqual(body["usage_scope"], "academic")
         self.assertEqual(
             body["usage_scopes_allowed"],
-            ["research", "academic", "internal"],
+            ["academic", "research", "internal"],
         )
         self.assertFalse(body["valuation_eligible"])
         self.assertFalse(body["live_use_allowed"])
@@ -433,7 +433,7 @@ class LicenceAndProvenanceTests(IssueApiBase):
         for snap in coverage["snapshots"].values():
             self.assertIn("source_last_available", snap)
             self.assertIn("stale", snap)
-            self.assertEqual(snap["usage_scope"], "research")
+            self.assertEqual(snap["usage_scope"], "academic")
         status = self.client.get("/v1/status").json()
         self.assert_envelope(status, source_key="sources")
         for entry in status["datasets"]:
@@ -668,7 +668,7 @@ class SessionAndOpenApiTests(IssueApiBase):
         self.assertTrue(row["open_null_reason"])
         self.assertIsNone(row["currency"])
         self.assertTrue(row["currency_missing_reason"])
-        self.assertEqual(row["usage_scope"], "research")
+        self.assertEqual(row["usage_scope"], "academic")
 
     def test_session_incomplete_rejected_by_default(self):
         self._insert_session(complete=False)

@@ -14,7 +14,14 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from ingest import connect, save
-from market import classify_missing_price, get, instrument_identity
+from market import (
+    MISSING_PRICE_REASON_EXPLANATIONS,
+    classify_missing_price,
+    get,
+    identity_completeness,
+    instrument_identity,
+    price_freshness,
+)
 from provenance import fingerprint, require, sha, verified_read
 from refresh import writer_lock
 from universe import audit, csv_safe
@@ -231,10 +238,26 @@ def investigate(day):
                 ),
             }
         detail.update(instrument_identity(ticker, row["venue"]))
+        detail.update(identity_completeness(detail))
         details.append(detail)
     require(len(details) == summary["missing_session_prices"])
+    freshness = price_freshness(
+        summary.get("source_last_available_date"), key
+    )
     return {
         "session": key,
+        "universe_total": summary.get("universe_total", len(rows)),
+        "covered": summary.get("covered"),
+        "missing": len(details),
+        "explained_missing": sum(
+            1 for d in details if d["missing_reason"]
+        ),
+        "unexplained_missing": sum(
+            1 for d in details if not d["missing_reason"]
+        ),
+        "missing_reason_taxonomy": dict(MISSING_PRICE_REASON_EXPLANATIONS),
+        "price_freshness": freshness,
+        "stale": freshness["stale"],
         "unpriced": len(details),
         "counts": dict(counts),
         "missing_reason_counts": dict(sorted(Counter(

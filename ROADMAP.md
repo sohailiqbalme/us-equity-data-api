@@ -1,4 +1,4 @@
-# Backend integration contract — US Equity Data API 0.7.0
+# Backend integration contract — US Equity Data API 0.8.0
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 

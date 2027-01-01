@@ -256,8 +256,10 @@ def run(tmp):
         check(
             combined["provider"] == "combined"
             and combined["providers_included"] == ["archive", "dolt", "apple"]
-            and combined["usage_scope"] == "research"
+            and combined["usage_scope"] == "academic"
+            and combined["usage_scopes_allowed"] == ["academic", "research", "internal"]
             and combined["valuation_eligible"] is False
+            and combined["live_use_allowed"] is False
             and combined["missing_reason"],
             "combined semantics and licence scope explicit",
         )

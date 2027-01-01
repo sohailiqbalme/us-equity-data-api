@@ -2,7 +2,101 @@
 
 Repository: https://github.com/sohailiqbalme/us-equity-data-api
 
-## Unreleased
+## 0.8.0 — 2027-01-01
+
+Complete-instructions program: CI/version truth, identity backfill,
+CIK-first contract, fresh-price/coverage, adjustment/actions, accuracy
+(blocked live), company bundle, operations, academic licence scope.
+Academic purposes, not production: live_use_allowed=false and
+valuation_eligible=false until data rights change.
+
+### Breaking changes
+
+- `usage_scope` now defaults to `academic` (was `research`), and
+  `usage_scopes_allowed` is ordered
+  `["academic", "research", "internal"]`. Operators may select
+  `research` or `internal` with `DATA_USAGE_SCOPE`; any other value
+  falls back to `academic`. `display_rights` stays per source and
+  `valuation_eligible=false` / `live_use_allowed=false` are unchanged.
+- Ambiguous symbol/share class now returns 409 AMBIGUOUS_SYMBOL with
+  candidates instead of serving a silent pick; multi-instrument CIK
+  price/action requests without ?symbol=/?instrument_id= return 409
+  AMBIGUOUS_INSTRUMENT. Unknown symbol returns 404 UNKNOWN_SYMBOL.
+- Partitions containing identity-unenrichable rows are recertified
+  incomplete (excluded from complete partitions) after identity
+  backfill; share class is null+reason until a source states it.
+
+### Added
+
+- CIK-first routes: GET /v1/companies/{cik}/facts|submissions|profile|
+  prices|corporate-actions|bundle plus paginated GET /v1/companies
+  (/v1/directory). Symbol routes include resolved CIK + instrument_id.
+  Bundle sections each carry completeness/freshness/provenance/
+  missing_reason; sector/industry peers inputs only, no ranking;
+  macro references with units/frequency/vintage or null+reason.
+- Identity join on every price read path and
+  `backfill.py --identity [--dry-run] [--report PATH]`: currency/MIC/
+  instrument/share-class/CIK only where source states them, conflicts
+  recorded, never relabelled, unenrichable rows flagged
+  identity_complete=false and listed with missing_reason.
+- Fresh-price hardening on existing permitted sources only (no new
+  scraper; supervisor permission does not override source terms):
+  retry/backoff, rate-limit pacing, idempotent upsert, append-only
+  price_revisions with history query, PRICE_STALE_THRESHOLD_DAYS
+  (default 4), coverage report explaining 100% of missing symbols
+  with reason taxonomy (missing never zero/suspended).
+- Adjustment validation: validate_adjusted_series contradictions
+  rejected with report, unknown basis never mapped to adjusted,
+  corporate-actions accessor per CIK/instrument with provenance.
+- GET /v1/scheduler/health: per-collector last/next run,
+  success/failure, stale sources, licence envelope.
+
+- `version.py` is the single version source (`__version__`); README
+  (corrected from the stale 0.6.0), CHANGELOG and package version are
+  asserted to agree by a unit test.
+- CI workflow (`.github/workflows/test.yml`): full unit suite
+  (offline, no network in unit tests) plus offline blackbox on push
+  and pull request, pinned Python 3.12, hash-pinned dependencies
+  (`pip install --require-hashes -r requirements.lock`). The workflow
+  file must be added manually by the repository owner -- the GitHub
+  App cannot push workflow files (403); see README.
+- `scheduler.scheduler_health(env=None, state_path=None, now=None,
+  states=None)`: per-collector last/next run, success/failure and
+  stale sources as a JSON-ready dict for the scheduler health route
+  (route wiring is coordinator integration; signature documented in
+  the docstring). `Scheduler.health()` / `Scheduler.log_event()`
+  added; `structured_log_line()` / `redact_for_log()` emit JSON log
+  lines with secrets and PII (keys, tokens, bearer values, emails)
+  redacted.
+- `backup.restore()` / `backup.verify_backup()` and
+  `python backup.py --restore [--overwrite] [--sha256 HEX] BACKUP
+  DEST`: verified SQLite restore (integrity + optional digest,
+  0600 destination, existing destination refused unless
+  `--overwrite`, failed restore never destroys the previous file),
+  covered by a round-trip test.
+- `accuracy.py`: blocked live runs can now publish an honest report
+  (`--json-out` / `--md-out` with `--live-sec`): verdict `BLOCKED`,
+  exact blocker, numeric fields null -- never zero, never PASS.
+  `python accuracy.py --report-template` prints the publishable
+  report skeleton. Live accuracy remains BLOCKED for this release:
+  no `DATA_USER_AGENT` contact email was provided, so no live sample
+  was run and no accuracy number is claimed (see README).
+- `serve.serve_posture(config)`: machine-readable loopback/TLS/
+  reverse-proxy posture summary; remote plain HTTP remains refused.
+- NOTICE: per-source permission basis, including the price sources
+  (DoltHub research candidates, securities-js archive CC BY 4.0 with
+  mixed upstream origins, Massive only under the operator's own
+  authorization), and the statement that supervisor/institutional
+  permission to collect does not override source terms.
+
+### Changed
+
+- TODO (coordinator): changed behaviour from the other slices.
+
+### Fixed
+
+- TODO (coordinator): fixes from the other slices.
+
 
 ## 0.7.0 — 2027-01-01
 

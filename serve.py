@@ -205,6 +205,25 @@ def validate_config(host=None, port=None, tls_cert=None, tls_key=None,
     return config
 
 
+def serve_posture(config):
+    """Machine-readable bind/TLS posture for ops checks and docs.
+
+    Pure summary of an already-validated ServeConfig; in particular
+    ``remote_plain_http_allowed`` is always False -- validate_config
+    refuses that combination before a config can exist.
+    """
+    return {
+        "host": config.host,
+        "port": config.port,
+        "loopback": config.loopback,
+        "tls": config.tls,
+        "reverse_proxy_ack": config.reverse_proxy_ack,
+        "scheme": "https" if config.tls else "http",
+        "remote_plain_http_allowed": False,
+        "warnings": list(config.warnings),
+    }
+
+
 def uvicorn_kwargs(config):
     """Keyword arguments for uvicorn.run('api:app', **kwargs)."""
     kwargs = {"host": config.host, "port": config.port, "log_level": config.log_level}

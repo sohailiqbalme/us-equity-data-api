@@ -125,6 +125,50 @@ MISSING_PRICE_REASONS = (
     "no_rows_in_range",
     "unknown",
 )
+MISSING_PRICE_REASON_EXPLANATIONS = {
+    "not_in_source": "symbol is in the listing universe but absent from "
+    "the price source manifest/membership",
+    "stale_source": "the price source's last available date is before "
+    "the requested session, so no symbol can have a bar for it",
+    "no_rows_in_range": "symbol is known to the source but has no bar "
+    "on/after the requested session in the stored range; this alone "
+    "does not establish a halt or suspension",
+    "unknown": "source membership and last-available evidence are not "
+    "recorded, so the gap cannot be attributed honestly",
+}
+
+# Freshness: a price source is stale when its last available session is
+# more than PRICE_STALE_THRESHOLD_DAYS calendar days before the as-of
+# date. Default 4 covers a normal weekend plus one holiday/settlement
+# day (Friday close -> Tuesday). Override with the environment variable
+# of the same name (integer 0..365); invalid values are rejected, never
+# silently replaced.
+DEFAULT_STALE_THRESHOLD_DAYS = 4
+STALE_THRESHOLD_ENV = "PRICE_STALE_THRESHOLD_DAYS"
+
+# Permitted fresh-price sources already integrated in this package.
+# No other scraper is added: collection stays within each source's
+# terms/authorization gate recorded here.
+FRESH_PRICE_SOURCES = {
+    "dolt": {
+        "collector": "dolt.py",
+        "requires": [],
+        "note": "daily ohlcv + split/dividend tables, 1s pacing, "
+        "curl retry with backoff",
+    },
+    "massive": {
+        "collector": "grouped.py (market.py --massive)",
+        "requires": ["MASSIVE_API_KEY", "MASSIVE_AUTHORIZED=yes"],
+        "note": "grouped daily bars (adjusted=false) + splits/dividends, "
+        "paced to the provider rate limit",
+    },
+    "archive": {
+        "collector": "market.py / backfill.py",
+        "requires": [],
+        "note": "historical archive; treated as stale once its last "
+        "available date passes the stale threshold",
+    },
+}
 
 
 def normalize_adjustment_basis(value):
@@ -217,6 +261,174 @@ def instrument_identity(symbol, exchange=None, currency=None,
     }
 
 
+def normalize_cik(value):
+    """10-digit zero-padded CIK string, or None; invalid raises."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("invalid cik")
+    if isinstance(value, int):
+        if not 0 < value < 10**10:
+            raise ValueError("invalid cik")
+        return str(value).zfill(10)
+    if isinstance(value, str) and re.fullmatch(r"\d{1,10}", value.strip()):
+        number = int(value.strip())
+        if number <= 0:
+            raise ValueError("invalid cik")
+        return str(number).zfill(10)
+    raise ValueError("invalid cik")
+
+
+def identity_completeness(row):
+    """Identity completeness of one price row; never invents values.
+
+    A row is identity-complete only when currency, exchange MIC and
+    share class are all stated (by the source or a listing join).
+    Anything missing stays null with its *_reason, the row is marked
+    incomplete_for_valuation, and missing_reason names every gap.
+    """
+    missing_fields = []
+    reasons = {}
+    for field in ("currency", "exchange_mic", "share_class"):
+        if row.get(field) is None:
+            missing_fields.append(field)
+            reasons[field] = row.get(field + "_reason") or (
+                field + "_not_stated_by_source"
+            )
+    complete = not missing_fields
+    return {
+        "identity_complete": complete,
+        "incomplete_for_valuation": not complete,
+        "identity_missing_fields": missing_fields,
+        "identity_missing_reasons": reasons,
+        "identity_missing_reason": None if complete else ";".join(
+            f"{field}:{reasons[field]}" for field in missing_fields
+        ),
+    }
+
+
+def stale_threshold_days(env=None):
+    """Configured stale threshold in calendar days (default 4)."""
+    env = os.environ if env is None else env
+    raw = env.get(STALE_THRESHOLD_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_STALE_THRESHOLD_DAYS
+    if not re.fullmatch(r"\d{1,3}", str(raw).strip()):
+        raise ValueError(
+            f"{STALE_THRESHOLD_ENV} must be an integer 0..365"
+        )
+    value = int(str(raw).strip())
+    if value > 365:
+        raise ValueError(f"{STALE_THRESHOLD_ENV} must be an integer 0..365")
+    return value
+
+
+def price_freshness(source_last_available_date=None, as_of=None,
+                    threshold_days=None, env=None):
+    """Stale flag for one price source/session.
+
+    Returns {source_last_available_date, as_of, age_days,
+    stale_threshold_days, stale, stale_reason}. stale is None (with a
+    reason) when the source's last available date is not recorded --
+    unknown freshness is never reported as fresh.
+    """
+    threshold = (
+        stale_threshold_days(env) if threshold_days is None
+        else threshold_days
+    )
+    if isinstance(threshold, bool) or not isinstance(threshold, int) \
+            or not 0 <= threshold <= 365:
+        raise ValueError("stale threshold must be an integer 0..365")
+    as_of_day = date.fromisoformat(str(as_of)) if as_of else date.today()
+    last = (
+        date.fromisoformat(str(source_last_available_date))
+        if source_last_available_date else None
+    )
+    if last is None:
+        return {
+            "source_last_available_date": None,
+            "as_of": as_of_day.isoformat(),
+            "age_days": None,
+            "stale_threshold_days": threshold,
+            "stale": None,
+            "stale_reason": "source_last_available_date_not_recorded",
+        }
+    age = (as_of_day - last).days
+    stale = age > threshold
+    return {
+        "source_last_available_date": last.isoformat(),
+        "as_of": as_of_day.isoformat(),
+        "age_days": age,
+        "stale_threshold_days": threshold,
+        "stale": stale,
+        "stale_reason": (
+            "source_last_available_date_older_than_stale_threshold"
+            if stale else None
+        ),
+    }
+
+
+def source_last_available_dates(db, providers=("archive", "dolt", "massive")):
+    """Newest stored price date per provider (None when no rows)."""
+    tables = {
+        r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    result = {}
+    for provider in providers:
+        if "observations" not in tables:
+            result[provider] = None
+            continue
+        row = db.execute(
+            "SELECT max(day) FROM observations "
+            "WHERE provider=? AND kind='prices'",
+            (provider,),
+        ).fetchone()
+        result[provider] = row[0] if row else None
+    return result
+
+
+def fresh_price_source_status(env=None):
+    """Permitted fresh-price sources and their authorization blockers.
+
+    Records honestly what blocks live collection (missing credentials
+    or authorization); never exposes credential values.
+    """
+    env = os.environ if env is None else env
+    blockers = []
+    sources = {}
+    for name, info in FRESH_PRICE_SOURCES.items():
+        missing = []
+        for requirement in info["requires"]:
+            if "=" in requirement:
+                key, wanted = requirement.split("=", 1)
+                if env.get(key) != wanted:
+                    missing.append(requirement)
+            elif not env.get(requirement):
+                missing.append(requirement)
+        sources[name] = {
+            "collector": info["collector"],
+            "note": info["note"],
+            "configured": not missing,
+            "missing_requirements": missing,
+        }
+        blockers.extend(
+            f"{name}: {requirement} not set" for requirement in missing
+        )
+    agent = env.get("DATA_USER_AGENT", "")
+    if "@" not in agent:
+        blockers.append(
+            "directory refresh: DATA_USER_AGENT with a real contact "
+            "email not set"
+        )
+    return {
+        "sources": sources,
+        "live_collect_blockers": blockers,
+        "live_collect_attempted": False,
+    }
+
+
 def classify_missing_price(as_of, last_price_date=None, in_source=None,
                            source_last_available_date=None):
     """Honest missing-price reason for one symbol/session, or None.
@@ -283,6 +495,23 @@ def _init_once(db):
     db.execute("""CREATE TABLE IF NOT EXISTS verified_batches(provider TEXT,kind TEXT,partition TEXT,digest TEXT,normalized TEXT,n INTEGER,
     complete INTEGER DEFAULT 1,rejected INTEGER DEFAULT 0,
     PRIMARY KEY(provider,kind,partition))""")
+    # Append-only price revision history: every distinct stored payload
+    # for (provider, symbol, day) is preserved in order; corrections
+    # append a new revision, the old row is never updated or deleted
+    # (enforced by triggers below).
+    db.execute("""CREATE TABLE IF NOT EXISTS price_revisions(
+      provider TEXT,symbol TEXT,day TEXT,revision INTEGER,
+      partition TEXT,payload TEXT,payload_sha256 TEXT,source TEXT,
+      source_digest TEXT,observed TEXT,change_reason TEXT,
+      PRIMARY KEY(provider,symbol,day,revision))""")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS price_revision_lookup "
+        "ON price_revisions(provider,symbol,day,revision)"
+    )
+    for event in ("UPDATE", "DELETE"):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS price_revisions_no_{event.lower()}
+            BEFORE {event} ON price_revisions
+            BEGIN SELECT RAISE(ABORT, 'price_revisions is append-only'); END""")
     migrate_columns(db, "batches", {"normalizer": "TEXT", "source_revision": "TEXT"})
     migrate_columns(
         db,
@@ -375,6 +604,137 @@ def _prune_versions(db):
         )
 
 
+def _payload_text(row):
+    return json.dumps(row, sort_keys=True, allow_nan=False)
+
+
+def append_price_revisions(db, provider, partition, url, digest, stamp,
+                           old_rows, new_rows, change_reason="correction",
+                           old_observed=None, old_source=None,
+                           old_digest=None):
+    """Append revisions for changed price payloads; return count added.
+
+    old_rows/new_rows are payload dicts for one partition. Identical
+    payloads add nothing (idempotent upsert). A pre-existing payload
+    with no revision history is preserved first, then the new payload
+    is appended, so a correction never destroys the prior value.
+    """
+    def grouped(rows):
+        result = {}
+        for row in rows:
+            result.setdefault((row["symbol"], row["date"]), []).append(row)
+        return result
+
+    old_by_key = grouped(old_rows)
+    new_by_key = grouped(new_rows)
+    added = 0
+    for key in sorted(new_by_key):
+        symbol, day = key
+        old_payloads = sorted(_payload_text(r) for r in old_by_key.get(key, []))
+        new_payloads = sorted(_payload_text(r) for r in new_by_key[key])
+        if old_payloads == new_payloads:
+            # Seed history for rows stored before revisions existed.
+            existing = db.execute(
+                "SELECT count(*) FROM price_revisions "
+                "WHERE provider=? AND symbol=? AND day=?",
+                (provider, symbol, day),
+            ).fetchone()[0]
+            if existing:
+                continue
+            entries = [(p, "initial") for p in new_payloads]
+        else:
+            existing_payloads = [
+                r[0] for r in db.execute(
+                    "SELECT payload FROM price_revisions "
+                    "WHERE provider=? AND symbol=? AND day=? "
+                    "ORDER BY revision",
+                    (provider, symbol, day),
+                )
+            ]
+            entries = []
+            for payload in old_payloads:
+                if payload not in existing_payloads:
+                    entries.append((payload, "pre_revision_history_snapshot"))
+            for payload in new_payloads:
+                if payload not in old_payloads:
+                    entries.append((payload, change_reason))
+            if not entries:
+                continue
+        revision = db.execute(
+            "SELECT coalesce(max(revision),0) FROM price_revisions "
+            "WHERE provider=? AND symbol=? AND day=?",
+            (provider, symbol, day),
+        ).fetchone()[0]
+        for payload, reason in entries:
+            revision += 1
+            preserved = reason in (
+                "pre_revision_history_snapshot", "initial",
+            )
+            db.execute(
+                "INSERT INTO price_revisions(provider,symbol,day,revision,"
+                "partition,payload,payload_sha256,source,source_digest,"
+                "observed,change_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    provider, symbol, day, revision, partition, payload,
+                    hashlib.sha256(payload.encode()).hexdigest(),
+                    old_source if preserved and old_source else url,
+                    old_digest if preserved and old_digest else digest,
+                    old_observed if preserved and old_observed else stamp,
+                    reason,
+                ),
+            )
+            added += 1
+    return added
+
+
+def price_revision_history(provider, symbol, day, db=None):
+    """Queryable append-only revision history for one price, oldest first.
+
+    Each entry: {provider, symbol, date, revision, partition, row,
+    payload_sha256, source_url, source_digest, observed_at,
+    change_reason}. The latest entry is the currently stored payload
+    after a correction; earlier entries are preserved verbatim.
+    """
+    day = date.fromisoformat(str(day)).isoformat()
+    own = db is None
+    if own:
+        db = connect(readonly=True)
+    try:
+        tables = {
+            r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "price_revisions" not in tables:
+            return []
+        rows = db.execute(
+            "SELECT revision,partition,payload,payload_sha256,source,"
+            "source_digest,observed,change_reason FROM price_revisions "
+            "WHERE provider=? AND symbol=? AND day=? ORDER BY revision",
+            (provider, symbol, day),
+        ).fetchall()
+    finally:
+        if own:
+            db.close()
+    return [
+        {
+            "provider": provider,
+            "symbol": symbol,
+            "date": day,
+            "revision": revision,
+            "partition": partition,
+            "row": json.loads(payload),
+            "payload_sha256": payload_sha256,
+            "source_url": source,
+            "source_digest": source_digest,
+            "observed_at": observed,
+            "change_reason": change_reason,
+        }
+        for (revision, partition, payload, payload_sha256, source,
+             source_digest, observed, change_reason) in rows
+    ]
+
+
 def put(
     provider,
     kind,
@@ -415,10 +775,20 @@ def put(
         db.execute("BEGIN IMMEDIATE")
         try:
             existing = db.execute(
-                "SELECT observed,digest FROM batches "
+                "SELECT observed,digest,source FROM batches "
                 "WHERE provider=? AND kind=? AND partition=?",
                 key,
             ).fetchone()
+            old_price_rows = []
+            if kind == "prices":
+                old_price_rows = [
+                    json.loads(r[0])
+                    for r in db.execute(
+                        "SELECT payload FROM observations WHERE provider=? "
+                        "AND kind=? AND partition=?",
+                        key,
+                    )
+                ]
             if (
                 existing
                 and existing[1] != digest
@@ -472,6 +842,19 @@ def put(
                     for r in rows
                 ),
             )
+            if kind == "prices":
+                # Append-only correction history; identical re-put is
+                # a no-op here (idempotent upsert).
+                append_price_revisions(
+                    db, provider, partition, url, digest, stamp,
+                    old_price_rows, rows,
+                    change_reason=(
+                        "initial" if not old_price_rows else "correction"
+                    ),
+                    old_observed=existing[0] if existing else None,
+                    old_source=existing[2] if existing else None,
+                    old_digest=existing[1] if existing else None,
+                )
             certify(
                 db,
                 key,
@@ -516,7 +899,7 @@ def positive(x):
 
 def bar(symbol, day, o, h, l, c, v, basis, provider=None, exchange=None,
         currency=None, currency_basis=None, share_class=None,
-        open_null_reason=None):
+        open_null_reason=None, cik=None):
     """One typed daily price row.
 
     open/high/low/close are exact decimal strings; open may be null
@@ -560,11 +943,15 @@ def bar(symbol, day, o, h, l, c, v, basis, provider=None, exchange=None,
     row.update(adjustment_basis_for(provider, basis))
     row.update(instrument_identity(symbol, exchange, currency,
                                    currency_basis, share_class))
+    row["cik"] = normalize_cik(cik)
+    row["cik_reason"] = None if row["cik"] else "issuer_cik_not_stated_by_source"
+    row.update(identity_completeness(row))
     return row
 
 
 def action_identity(symbol, exchange=None, currency=None,
-                    currency_basis=None, share_class=None, is_dividend=False):
+                    currency_basis=None, share_class=None, is_dividend=False,
+                    cik=None):
     """Identity fields for a corporate-action row.
 
     A dividend amount's currency is only what the source states; a US
@@ -579,34 +966,90 @@ def action_identity(symbol, exchange=None, currency=None,
     elif currency is None:
         identity.update(currency=None, currency_basis=None,
                         currency_reason="not_stated_by_source")
+    identity["cik"] = normalize_cik(cik)
+    identity["cik_reason"] = (
+        None if identity["cik"] else "issuer_cik_not_stated_by_source"
+    )
     return identity
 
 
 def enrich_price_row(row, listing=None, provider=None, exchange=None,
-                     currency=None, share_class=None):
+                     currency=None, share_class=None, cik=None):
     """Fill identity/basis/typed fields on a stored price row (copy).
 
-    For read-time joins: ``listing`` is a listings/directory row dict
-    (exchange_code/exchange/venue, optional currency/share_class).
-    Stated values on the row win; unknown fields stay explicit nulls
-    with reasons. Legacy string volumes are converted only when
-    integral; a non-integral legacy volume raises instead of rounding.
+    For read-time joins and the stored-row backfill: ``listing`` is a
+    listings/directory row dict (exchange_code/exchange/venue,
+    optional currency/share_class/cik). Values already stated on the
+    row always win: currency, MIC and share class are never relabelled
+    from a listing; a disagreeing listing value is recorded in
+    identity_conflicts instead. Unknown fields stay explicit nulls
+    with reasons and the row is flagged incomplete_for_valuation.
+    Legacy string volumes are converted only when integral; a
+    non-integral legacy volume raises instead of rounding.
     """
     if not isinstance(row, dict) or not row.get("symbol"):
         raise ValueError("invalid price row")
     out = dict(row)
     listing = listing or {}
-    exchange = exchange or listing.get("exchange_code") or listing.get("exchange") \
-        or listing.get("venue") or out.get("exchange_mic")
-    currency = currency or out.get("currency") or listing.get("currency")
-    share_class = share_class or out.get("share_class") or listing.get("share_class")
-    out.update(instrument_identity(out["symbol"], exchange, currency,
-                                   out.get("currency_basis"), share_class))
+    conflicts = list(out.get("identity_conflicts") or [])
+
+    def conflict(field, stated, offered):
+        entry = {"field": field, "stated": stated, "listing": offered}
+        if entry not in conflicts:
+            conflicts.append(entry)
+
+    offered_exchange = exchange or listing.get("exchange_code") \
+        or listing.get("exchange") or listing.get("venue")
+    offered_mic = mic_for_exchange(offered_exchange)
+    stated_mic = out.get("exchange_mic")
+    if stated_mic and offered_mic and stated_mic != offered_mic:
+        conflict("exchange_mic", stated_mic, offered_mic)
+    effective_exchange = stated_mic or offered_exchange
+
+    offered_currency = currency or listing.get("currency")
+    stated_currency = out.get("currency")
+    if stated_currency and offered_currency \
+            and stated_currency != offered_currency:
+        conflict("currency", stated_currency, offered_currency)
+    effective_currency = stated_currency or offered_currency
+    currency_basis = out.get("currency_basis") if stated_currency else (
+        "stated_by_listing" if offered_currency else None
+    )
+
+    offered_share = share_class or listing.get("share_class")
+    stated_share = out.get("share_class")
+    if stated_share and offered_share and stated_share != offered_share:
+        conflict("share_class", stated_share, offered_share)
+    effective_share = stated_share or offered_share
+
+    out.update(instrument_identity(out["symbol"], effective_exchange,
+                                   effective_currency, currency_basis,
+                                   effective_share))
+    if conflicts:
+        out["identity_conflicts"] = conflicts
+    else:
+        out.pop("identity_conflicts", None)
+
+    offered_cik = normalize_cik(
+        cik if cik is not None else listing.get("cik")
+    )
+    stated_cik = normalize_cik(out.get("cik"))
+    if stated_cik and offered_cik and stated_cik != offered_cik:
+        conflict("cik", stated_cik, offered_cik)
+        out["identity_conflicts"] = conflicts
+    out["cik"] = stated_cik or offered_cik
+    out["cik_reason"] = None if out["cik"] else (
+        out.get("cik_reason") or "issuer_cik_not_stated_by_source"
+    )
     if out.get("adjustment_basis") not in ADJUSTMENT_BASES:
         out.update(adjustment_basis_for(provider or out.get("provider"),
                                         out.get("basis")))
     if out.get("open") is None:
-        out["open_null_reason"] = out.get("open_null_reason") or "not_stated_by_source"
+        out["open_null_reason"] = out.get("open_null_reason") or (
+            "open_not_reported_by_source"
+            if isinstance(out.get("missing"), list) and "open" in out["missing"]
+            else "not_stated_by_source"
+        )
         missing = list(out.get("missing") or [])
         if "open" not in missing:
             missing.append("open")
@@ -616,8 +1059,8 @@ def enrich_price_row(row, listing=None, provider=None, exchange=None,
         out.setdefault("missing", [])
     if "volume" in out:
         out["volume"] = _integral_volume(out["volume"])
+    out.update(identity_completeness(out))
     return out
-
 
 def validate_price_row(row):
     """Raise ValueError unless ``row`` meets the typed price contract."""
@@ -658,6 +1101,18 @@ def validate_price_row(row):
         row["symbol"], mic, row.get("share_class")
     ):
         raise ValueError("instrument_id does not match symbol/MIC/share class")
+    if "cik" in row:
+        if row["cik"] is None:
+            if not row.get("cik_reason"):
+                raise ValueError("null cik requires cik_reason")
+        elif normalize_cik(row["cik"]) != row["cik"]:
+            raise ValueError("cik must be a 10-digit zero-padded string")
+    if "incomplete_for_valuation" in row:
+        expected = identity_completeness(row)
+        for field in ("identity_complete", "incomplete_for_valuation",
+                      "identity_missing_fields", "identity_missing_reason"):
+            if row.get(field) != expected[field]:
+                raise ValueError(f"{field} inconsistent with identity fields")
     return row
 
 
@@ -766,6 +1221,267 @@ def validate_corporate_actions(prices, actions, jump_ratio=Decimal("2")):
     return checks
 
 
+def validate_adjusted_series(prices, actions, jump_ratio=Decimal("2")):
+    """Validate a price series against corporate actions.
+
+    Contradictions are rejected with a report, never silently
+    corrected: flagged checks are returned under both ``contradictions``
+    and ``rejected`` and ``ok`` is False. Unknown adjustment basis
+    yields cannot_validate checks, so an unknown-basis series is never
+    treated as adjusted.
+    """
+    checks = validate_corporate_actions(prices, actions, jump_ratio)
+    contradictions = [c for c in checks if c["status"] == "flagged"]
+    cannot = [c for c in checks if c["status"] == "cannot_validate"]
+    bases = sorted({
+        r.get("adjustment_basis") or "unknown" for r in prices
+    })
+    return {
+        "ok": not contradictions and not cannot,
+        "adjustment_bases": bases,
+        "checks": checks,
+        "contradictions": contradictions,
+        "rejected": contradictions,
+        "cannot_validate": cannot,
+    }
+
+
+def _snapshot_rows(db, dataset, identity):
+    tables = {
+        r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if "snapshots" not in tables:
+        return []
+    row = db.execute(
+        "SELECT body FROM snapshots WHERE dataset=? AND identity=?",
+        (dataset, identity),
+    ).fetchone()
+    if not row:
+        return []
+    try:
+        data = json.loads(row[0])
+    except (ValueError, TypeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def directory_by_symbol(db):
+    """symbol -> {cik set, exchanges set} from directory/listings snapshots."""
+    result = {}
+    for record in _snapshot_rows(db, "directory", "US"):
+        ticker = record.get("ticker")
+        if not ticker:
+            continue
+        entry = result.setdefault(ticker, {"ciks": set(), "exchanges": set()})
+        try:
+            cik = normalize_cik(record.get("cik"))
+        except ValueError:
+            cik = None
+        if cik:
+            entry["ciks"].add(cik)
+        if record.get("exchange"):
+            entry["exchanges"].add(record["exchange"])
+    for identity in ("nasdaq", "other"):
+        for record in _snapshot_rows(db, "listings", identity):
+            symbol = record.get("symbol")
+            if not symbol:
+                continue
+            entry = result.setdefault(
+                symbol, {"ciks": set(), "exchanges": set()}
+            )
+            if record.get("exchange_code"):
+                entry["exchanges"].add(record["exchange_code"])
+    return result
+
+
+def corporate_actions(cik=None, instrument_id=None, symbol=None,
+                      start=None, end=None, provider=None, db=None,
+                      limit=10000):
+    """Corporate actions per CIK / instrument / symbol, with provenance.
+
+    Signature for the API layer:
+        corporate_actions(cik=None, instrument_id=None, symbol=None,
+                          start=None, end=None, provider=None, db=None,
+                          limit=10000) -> dict
+
+    Exactly one selector is required. A CIK resolves through the
+    stored directory snapshot to every symbol for that issuer (share
+    classes are returned, never silently picked). An instrument_id is
+    the local ``local:SYMBOL@MIC#SHARE_CLASS`` form; rows match on
+    symbol and, where the row states them, MIC/share class.
+    Returns {cik, symbols, instrument_id, count, actions,
+    missing_reason, validation, provenance}. Each action carries its
+    stored payload plus provider, partition, source_url,
+    source_digest, observed_at and partition_complete. ``validation``
+    is validate_adjusted_series() over the same provider's stored
+    prices when available (contradictions reported, not corrected),
+    else a cannot_validate report with a reason.
+    """
+    selectors = [s for s in (cik, instrument_id, symbol) if s]
+    if len(selectors) != 1:
+        raise ValueError("supply exactly one of cik, instrument_id, symbol")
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= 100000:
+        raise ValueError("limit must be an integer 1..100000")
+    start_day = date.fromisoformat(str(start)).isoformat() if start else "1900-01-01"
+    end_day = date.fromisoformat(str(end)).isoformat() if end else date.today().isoformat()
+    if start_day > end_day:
+        raise ValueError("start after end")
+    wanted_mic = wanted_share = None
+    if instrument_id:
+        match = re.fullmatch(r"local:([^@#]+)@([^#]+)#(.+)", instrument_id)
+        if not match:
+            raise ValueError("instrument_id must be local:SYMBOL@MIC#SHARE_CLASS")
+        symbol = match.group(1)
+        wanted_mic = None if match.group(2) == "UNKNOWN" else match.group(2)
+        wanted_share = None if match.group(3) == "UNKNOWN" else match.group(3)
+    resolved_cik = normalize_cik(cik) if cik else None
+    own = db is None
+    if own:
+        db = connect(readonly=True)
+    try:
+        directory = directory_by_symbol(db)
+        missing_reason = None
+        if resolved_cik:
+            symbols = sorted(
+                s for s, entry in directory.items()
+                if resolved_cik in entry["ciks"]
+            )
+            if not symbols:
+                missing_reason = "cik_not_in_directory"
+        else:
+            symbols = [symbol]
+            entry = directory.get(symbol, {"ciks": set()})
+            if len(entry["ciks"]) == 1:
+                resolved_cik = next(iter(entry["ciks"]))
+            elif len(entry["ciks"]) > 1:
+                missing_reason = "symbol_maps_to_multiple_ciks"
+        tables = {
+            r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        actions = []
+        prices = []
+        if symbols and {"observations", "batches"} <= tables:
+            placeholders = ",".join("?" for _ in symbols)
+            provider_clause = " AND o.provider=?" if provider else ""
+            params = [*symbols, start_day, end_day]
+            if provider:
+                params.append(provider)
+            verified_join = (
+                "LEFT JOIN verified_batches v "
+                "USING(provider,kind,partition)"
+                if "verified_batches" in tables else ""
+            )
+            complete_expr = "v.complete" if verified_join else "NULL"
+            for row in db.execute(
+                f"""SELECT o.payload,o.provider,o.kind,o.partition,
+                    b.source,b.digest,b.observed,{complete_expr}
+                    FROM observations o
+                    JOIN batches b USING(provider,kind,partition)
+                    {verified_join}
+                    WHERE o.symbol IN ({placeholders})
+                      AND o.day BETWEEN ? AND ?
+                      AND o.kind IN ('actions','splits','dividends')
+                      {provider_clause}
+                    ORDER BY o.day,o.symbol,o.provider,o.kind,o.payload
+                    LIMIT ?""",
+                (*params, limit),
+            ):
+                payload = json.loads(row[0])
+                if wanted_mic and payload.get("exchange_mic") \
+                        and payload["exchange_mic"] != wanted_mic:
+                    continue
+                if wanted_share and payload.get("share_class") \
+                        and payload["share_class"] != wanted_share:
+                    continue
+                entry = directory.get(payload.get("symbol"), {})
+                ciks = entry.get("ciks", set()) if entry else set()
+                action = dict(payload)
+                if not action.get("cik"):
+                    action["cik"] = resolved_cik if len(ciks) <= 1 else None
+                if action.get("cik") is None:
+                    action["cik_reason"] = (
+                        "symbol_maps_to_multiple_ciks" if len(ciks) > 1
+                        else "issuer_cik_not_stated_by_source"
+                    )
+                action.update(
+                    provider=row[1],
+                    kind=row[2],
+                    partition=row[3],
+                    source_url=row[4],
+                    source_digest=row[5],
+                    observed_at=row[6],
+                    partition_complete=(
+                        None if row[7] is None else bool(row[7])
+                    ),
+                )
+                actions.append(action)
+            for row in db.execute(
+                f"""SELECT o.payload FROM observations o
+                    WHERE o.symbol IN ({placeholders})
+                      AND o.day BETWEEN ? AND ? AND o.kind='prices'
+                      {provider_clause.replace('o.provider', 'o.provider')}
+                    ORDER BY o.day,o.symbol,o.provider,o.payload""",
+                params,
+            ):
+                prices.append(json.loads(row[0]))
+    finally:
+        if own:
+            db.close()
+    if not actions and missing_reason is None:
+        missing_reason = "no_corporate_actions_in_range"
+    if prices:
+        # Validate per symbol: series from different symbols/providers
+        # are never spliced into one close-to-close chain.
+        checks = []
+        for sym in sorted({p.get("symbol") for p in prices}):
+            report = validate_adjusted_series(
+                [p for p in prices if p.get("symbol") == sym],
+                [a for a in actions if a.get("symbol") == sym],
+            )
+            checks.extend(report["checks"])
+        contradictions = [c for c in checks if c["status"] == "flagged"]
+        cannot = [c for c in checks if c["status"] == "cannot_validate"]
+        validation = {
+            "ok": not contradictions and not cannot,
+            "adjustment_bases": sorted({
+                p.get("adjustment_basis") or "unknown" for p in prices
+            }),
+            "checks": checks,
+            "contradictions": contradictions,
+            "rejected": contradictions,
+            "cannot_validate": cannot,
+        }
+    else:
+        validation = {
+            "ok": False,
+            "adjustment_bases": [],
+            "checks": [],
+            "contradictions": [],
+            "rejected": [],
+            "cannot_validate": [],
+            "reason": "no_stored_prices_for_validation",
+        }
+    return {
+        "cik": resolved_cik,
+        "symbols": symbols,
+        "instrument_id": instrument_id,
+        "count": len(actions),
+        "actions": actions,
+        "missing_reason": missing_reason if not actions else None,
+        "validation": validation,
+        "provenance": {
+            "providers": sorted({a["provider"] for a in actions}),
+            "source_urls": sorted({a["source_url"] for a in actions}),
+            "source_digests": sorted({a["source_digest"] for a in actions}),
+        },
+    }
+
+
 def get(url, key=None):
     # Only fixed upstream destinations. Secrets travel via stdin, never argv.
     cmd = [
@@ -785,8 +1501,11 @@ def get(url, key=None):
             raise ValueError("invalid token")
         cmd += ["-H", "@-"]
         header = ("Authorization: Bearer " + key + "\n").encode()
-    else:
-        cmd += ["--retry", "2", "--retry-delay", "3"]
+    # Retry transient failures (including provider 429 rate-limit
+    # responses, whose Retry-After curl honours) with backoff, for
+    # authenticated and unauthenticated sources alike. Callers pace
+    # requests to each provider's rate limit before calling get().
+    cmd += ["--retry", "3", "--retry-delay", "3", "--retry-max-time", "120"]
     return subprocess.check_output(cmd + ["--", url], input=header)
 
 
@@ -834,6 +1553,7 @@ def archive(symbol, year=None, raw=None, store=put, listing=None):
                     record.get("currency_basis"),
                     (listing or {}).get("share_class") or x.get("share_class"),
                     is_dividend=group == "dividends",
+                    cik=(listing or {}).get("cik") or x.get("cik"),
                 ))
                 rows.append(record)
         store("archive", "actions", symbol, url, raw, rows)
